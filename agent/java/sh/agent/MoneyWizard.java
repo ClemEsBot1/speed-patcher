@@ -264,6 +264,13 @@ final class MoneyWizard {
         TextView or = tv("or type the new amount", 11, DIM, false); or.setPadding(0, dp(14), 0, dp(6)); c.addView(or);
         final EditText amount = field("new amount"); c.addView(amount);
         TextView close = btn("Close", false), next = btn("NARROW", true); c.addView(row(close, next));
+        if (count > 1 && count <= 4000) {
+            TextView why = tv("Stuck at the same number? Many copies of your cash exist (screen labels, caches) and they all change together, so narrowing can't tell them apart.", 11, DIM, false);
+            why.setPadding(0, dp(16), 0, dp(4)); c.addView(why);
+            TextView all = btn("SET ALL " + count, false), half = btn("TEST HALF", false); c.addView(row(all, half));
+            all.setOnClickListener(v -> setAll(count));
+            half.setOnClickListener(v -> bisect(count));
+        }
         final Dialog d = show(c); d.setCanceledOnTouchOutside(true);
         up.setOnClickListener(v -> { d.dismiss(); quick(1, count); });
         down.setOnClickListener(v -> { d.dismiss(); quick(2, count); });
@@ -272,6 +279,87 @@ final class MoneyWizard {
         close.setOnClickListener(v -> d.dismiss());
         next.setOnClickListener(v -> { try { Amount a = parse(amount.getText().toString(), profile.alpha); d.dismiss(); scan(a, false); } catch (Exception e) { toast(e.getMessage()); } });
     }
+
+    private long[] addresses(int max) {
+        long[] out = new long[Math.min(max, 4096)]; int n = 0;
+        for (int from = 0; n < out.length; from += 100) {
+            String rows = Native.resultRows(from, 100); if (rows.isEmpty()) break;
+            for (String ln : rows.split("\n")) { String[] f = ln.split("\t"); if (f.length >= 4 && n < out.length) out[n++] = Long.parseUnsignedLong(f[0], 16); }
+        }
+        return java.util.Arrays.copyOf(out, n);
+    }
+
+    /** write amount to one candidate */
+    private boolean put(long addr, String amountText, boolean freeze) {
+        Amount a = parse(amountText, profile.alpha);
+        if (fmt == 0) {
+            long e = exponentOf(a); double m = mant(a.value, e, a.suffixExp);
+            if (Native.writeBig(addr, m, e) != 0) return false;
+            if (freeze) { Native.freeze(addr, 5, Double.toString(m), true); Native.freeze(addr + 8, 3, Long.toString(e), true); }
+            return true;
+        }
+        BigDecimal v = a.value.scaleByPowerOfTen(a.suffixExp); if (fmt >= 3) v = v.setScale(0, RoundingMode.HALF_UP);
+        if (Native.writeValue(addr, TYPE_OF[fmt], v.toPlainString()) != 0) return false;
+        if (freeze) Native.freeze(addr, TYPE_OF[fmt], v.toPlainString(), true);
+        return true;
+    }
+
+    /** the game reads one real copy; writing the same amount into every candidate hits it whichever it is */
+    private void setAll(final int count) {
+        LinearLayout c = col(); c.addView(tv("SET ALL " + count, 11, ACCENT, true));
+        TextView t = tv("Writes the amount into every candidate. Copies the game only displays are overwritten again; the real one sticks.", 13, TXT, false);
+        t.setPadding(0, dp(6), 0, dp(8)); c.addView(t);
+        final EditText amount = field("500B"); c.addView(amount);
+        TextView close = btn("Close", false), set = btn("SET ALL", true), frz = btn("+ FREEZE", false); c.addView(row(close, frz, set));
+        final Dialog d = show(c);
+        close.setOnClickListener(v -> d.dismiss());
+        View.OnClickListener go = v -> {
+            boolean freeze = v == frz;
+            try {
+                long[] ad = addresses(4096); int ok = 0;
+                boolean canFreeze = freeze && ad.length * (fmt == 0 ? 2 : 1) <= 250;
+                if (freeze && !canFreeze) toast("Too many candidates to freeze (limit 250 slots). Setting only.");
+                for (long x : ad) if (put(x, amount.getText().toString(), canFreeze)) ok++;
+                toast("Set in " + ok + " places. Check the game.");
+                d.dismiss();
+            } catch (Exception e) { toast(e.getMessage()); }
+        };
+        set.setOnClickListener(go); frz.setOnClickListener(go);
+    }
+
+    /** binary search: scribble a test value into half the candidates; if the game's number moves, the real copy is in that half */
+    private void bisect(final int count) {
+        final long[] ad = addresses(4096); if (ad.length < 2) { after(ad.length); return; }
+        final int half = ad.length / 2; final String[] orig = new String[half];
+        for (int i = 0; i < half; i++) orig[i] = fmt == 0 ? Native.readBig(ad[i]) : Native.readValue(ad[i], TYPE_OF[fmt]);
+        for (int i = 0; i < half; i++) {
+            if (fmt == 0) { String[] me = orig[i].split("\t"); try { double cur = Double.parseDouble(me[0]); Native.writeBig(ad[i], cur < 5 ? 8.88 : 2.22, Long.parseLong(me[1])); } catch (Exception ignored) { } }   // always a different mantissa than now
+            else Native.writeValue(ad[i], TYPE_OF[fmt], orig[i].equals("77777") ? "55555" : "77777");
+        }
+        LinearLayout c = col(); c.addView(tv("TEST HALF", 11, ACCENT, true));
+        TextView t = tv("Wrote a different test amount (same power of ten) into " + half + " of " + ad.length + " candidates. Look at your money in the game. Did it change?", 14, TXT, false);
+        t.setPadding(0, dp(6), 0, dp(4)); c.addView(t);
+        TextView peek = tv("Tap Hide to see the game for 4 seconds.", 11, DIM, false); c.addView(peek);
+        TextView hide = btn("Hide 4s", false), no = btn("NO change", false), yes = btn("YES changed", true);
+        c.addView(row(hide)); c.addView(row(no, yes));
+        final Dialog d = show(c); d.setCancelable(false); d.setCanceledOnTouchOutside(false);
+        hide.setOnClickListener(v -> { d.hide(); ui().postDelayed(d::show, 4000); });
+        yes.setOnClickListener(v -> { d.dismiss(); Native.keepRange(0, half); finishBisect(); });
+        no.setOnClickListener(v -> {
+            for (int i = 0; i < half; i++) {                                    // put the originals back
+                if (fmt == 0) { String[] me = orig[i].split("\t"); try { Native.writeBig(ad[i], Double.parseDouble(me[0]), Long.parseLong(me[1])); } catch (Exception ignored) { } }
+                else Native.writeValue(ad[i], TYPE_OF[fmt], orig[i]);
+            }
+            d.dismiss(); Native.keepRange(half, ad.length); finishBisect();
+        });
+    }
+
+    private void finishBisect() {
+        int left = (int) Native.resultCount(); prefs.edit().putBoolean("active", left > 0).apply();
+        if (left == 1) { choose(1); return; }
+        if (left > 1) narrowOrChoose(left);
+    }
+    private void narrowOrChoose(int left) { if (left <= 8) choose(left); else narrow(left); }
 
     private void choose(int count) {
         String[] lines = Native.resultRows(0, 8).split("\n");
@@ -288,6 +376,9 @@ final class MoneyWizard {
             it.setOnClickListener(v -> { dd[0].dismiss(); edit(f); });
         }
         TextView close = btn("Close", false), more = btn("NARROW AGAIN", true); c.addView(row(close, more));
+        TextView all = btn("SET ALL " + count, false), half = btn("TEST HALF", false); c.addView(row(all, half));
+        all.setOnClickListener(v -> { dd[0].dismiss(); setAll(count); });
+        half.setOnClickListener(v -> { dd[0].dismiss(); bisect(count); });
         dd[0] = show(c); dd[0].setCanceledOnTouchOutside(true);
         close.setOnClickListener(v -> dd[0].dismiss());
         more.setOnClickListener(v -> { dd[0].dismiss(); narrow(count); });

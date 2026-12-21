@@ -9,7 +9,7 @@
 #include <unistd.h>
 int ms_init(const char*); int ms_first(int,int,const char*,const char*); int ms_next(int,const char*,const char*);
 long ms_count(void); long ms_rows(long,long,char*,size_t); int ms_write(uint64_t,int,const char*); int ms_freeze(uint64_t,int,const char*,int);
-int ms_undo(void); int ms_big_first(double,double,long long,double,double,long long,int); int ms_big_next(int,double,double,long long,double,double,long long,int); int ms_big_write(uint64_t,double,long long); int ms_big_read(uint64_t,char*,size_t); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
+int ms_undo(void); int ms_big_first(double,double,long long,double,double,long long,int); int ms_big_next(int,double,double,long long,double,double,long long,int); int ms_big_write(uint64_t,double,long long); int ms_keep(long,long); int ms_big_read(uint64_t,char*,size_t); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
 static int has(uint64_t a){ static char o[1<<16]; long n=ms_rows(0,ms_count()>5000?5000:ms_count(),o,sizeof o); char k[32]; snprintf(k,sizeof k,"\n%llx\t",(unsigned long long)a); char*h=malloc(strlen(o)+2); h[0]='\n'; strcpy(h+1,o); int r=strstr(h,k)!=0; free(h); (void)n; return r; }
 void ms_force_pvm(int);
 int main(int argc,char**argv){
@@ -55,6 +55,10 @@ int main(int argc,char**argv){
     bd->m=1.0; bd->e=5; r=ms_big_next(1,0,0,0,0,0,0,0); assert(r>=1 && has((uint64_t)bd)); bd->m=1.3011; bd->e=4;
     bd->m=1.3011; bd->e=4; assert(ms_big_write((uint64_t)bd, 9.99, 30)==0 && bd->m==9.99 && bd->e==30);
     char o2[96]; ms_big_read((uint64_t)bd,o2,sizeof o2); printf("read back: %s\n", o2);
+    { /* 3 copies of the same cash, only one 'real': bisect with keep */
+      struct { double m; long long e; } *c3=(void*)(arr+6200); for(int k=0;k<3;k++){ c3[k].m=2.5; c3[k].e=6; }
+      ms_reset(); int n=ms_big_first(2.4,2.6,6,0,0,0,0); assert(n>=3); assert(ms_keep(1,n)>=1);
+      assert(ms_count()==n-1); }
     struct { double m; int e; int pad; } *b32=(void*)(arr+6100); b32->m=5.5; b32->e=7; b32->pad=0; ms_reset();
     r=ms_big_first(5.4,5.6,7,0,0,0,0); assert(has((uint64_t)b32)); }
   puts("PASS"); return 0; }

@@ -378,6 +378,15 @@ int ms_big_next(int how, double l1, double h1, long long e1, double l2, double h
   nbak = 0;
   int r = atomic_load(&cancel_f) ? -5 : (int)(total ? nres : 0); atomic_store(&busy, 0); return r;
 }
+// keep only results [from, to): used to bisect which copy of a value the game really reads
+int ms_keep(long from, long to) {
+  if (!inited || mode != 1 || atomic_load(&busy)) return -3;
+  if (to > (long)nres) to = (long)nres;
+  if (from < 0 || from >= to) return -1;
+  memmove(res, res + from, (to - from) * sizeof(Res));
+  if (bexp) memmove(bexp, bexp + from, (to - from) * 8);
+  nres = (size_t)(to - from); nbak = 0; return (int)nres;
+}
 int ms_big_write(uint64_t a, double m, long long e) {
   uint8_t b[16]; memcpy(b, &m, 8); memcpy(b + 8, &e, 8);
   return wr(a, b, 16) == 16 ? 0 : -1;
@@ -459,6 +468,7 @@ jint J(scanBig)(JNIEnv *e, jclass c, jdouble l1, jdouble h1, jlong e1, jdouble l
 jint J(nextBig)(JNIEnv *e, jclass c, jint how, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_next(how, l1, h1, e1, l2, h2, e2, two); }
 jint J(writeBig)(JNIEnv *e, jclass c, jlong a, jdouble m, jlong ex) { return ms_big_write((uint64_t)a, m, ex); }
 jstring J(readBig)(JNIEnv *e, jclass c, jlong a) { char o[96]; ms_big_read((uint64_t)a, o, sizeof o); return (*e)->NewStringUTF(e, o); }
+jint J(keepRange)(JNIEnv *e, jclass c, jlong from, jlong to) { return ms_keep(from, to); }
 jint J(scanFirst)(JNIEnv *e, jclass c, jint t, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_first(t, k, x, y); R(e, a, x); R(e, b, y); return r; }
 jint J(scanNext)(JNIEnv *e, jclass c, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_next(k, x, y); R(e, a, x); R(e, b, y); return r; }
 void J(scanCancel)(JNIEnv *e, jclass c) { ms_cancel(); }
