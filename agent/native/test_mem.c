@@ -1,0 +1,34 @@
+// host self-check for the scanner
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+int ms_init(const char*); int ms_first(int,int,const char*,const char*); int ms_next(int,const char*,const char*);
+long ms_count(void); long ms_rows(long,long,char*,size_t); int ms_write(uint64_t,int,const char*); int ms_freeze(uint64_t,int,const char*,int);
+int ms_undo(void); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
+static int has(uint64_t a){ static char o[1<<16]; long n=ms_rows(0,ms_count()>5000?5000:ms_count(),o,sizeof o); char k[32]; snprintf(k,sizeof k,"\n%llx\t",(unsigned long long)a); char*h=malloc(strlen(o)+2); h[0]='\n'; strcpy(h+1,o); int r=strstr(h,k)!=0; free(h); (void)n; return r; }
+int main(void){
+  assert(ms_init("/tmp")==0);
+  int32_t *arr = mmap(0, 1<<20, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+  for (int i=0;i<1000;i++) arr[i]=i*7+3;
+  arr[500]=123456789; arr[900]=123456789;
+  int r=ms_first(2,0,"123456789",0); printf("first: %d hits\n", r); assert(r>=2);
+  assert(has((uint64_t)&arr[500]) && has((uint64_t)&arr[900]));
+  arr[500]=42;
+  r=ms_next(0,"42",0); printf("next exact 42: %d hits\n", r); assert(has((uint64_t)&arr[500])); assert(!has((uint64_t)&arr[900]));
+  assert(ms_undo()>=2);                                   // undo -> back to 123456789 candidates
+  r=ms_next(5,0,0); printf("changed: %d\n", r); assert(has((uint64_t)&arr[500]) && !has((uint64_t)&arr[900]));
+  assert(ms_write((uint64_t)&arr[900],2,"7")==0 && arr[900]==7);
+  assert(ms_freeze((uint64_t)&arr[500],2,"99",1)==0); arr[500]=1; usleep(120000); printf("frozen value: %d\n", arr[500]); assert(arr[500]==99);
+  ms_freeze((uint64_t)&arr[500],2,"",0); arr[500]=5; usleep(100000); assert(arr[500]==5);
+  float *f=(float*)(arr+2000); f[10]=3.5f; ms_reset();
+  r=ms_first(4,0,"3.5",0); printf("float 3.5: %d hits\n", r); assert(has((uint64_t)&f[10]));
+  f[10]=4.5f; r=ms_next(7,0,0); assert(has((uint64_t)&f[10]));                 // increased
+  // unknown initial value -> changed
+  int32_t *u=arr+3000; u[0]=10; ms_reset(); r=ms_first(2,4,0,0); printf("snapshot: %d\n", r); assert(r==0);
+  u[0]=11; r=ms_next(5,0,0); printf("snapshot changed: %d hits\n", r); assert(has((uint64_t)&u[0]));
+  puts("PASS"); return 0; }

@@ -7,7 +7,7 @@ CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin
 for t in aarch64:arm64-v8a:aarch64-linux-android24 armv7a:armeabi-v7a:armv7a-linux-androideabi24 x86_64:x86_64:x86_64-linux-android24; do
   IFS=: read _ abi tgt <<<"$t"; mkdir -p $A/$abi
   $CC/clang --target=$tgt -O2 -fPIC -shared -Wall -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL \
-    -o $A/$abi/libspeedhack.so native/speedhack.c -llog -ldl
+    -o $A/$abi/libspeedhack.so native/speedhack.c native/memscan.c -llog -ldl -lm
   $CC/llvm-strip $A/$abi/libspeedhack.so
 done
 rm -rf /tmp/agent_cls; mkdir -p /tmp/agent_cls

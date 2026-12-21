@@ -81,13 +81,13 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(28.dp))
             var settings by remember { mutableStateOf(false) }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Speed Patcher", fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("Cheat Patcher", fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                 Text("⚙", fontSize = 22.sp, color = Dim, modifier = Modifier.clip(CircleShape).clickable { settings = true }.padding(10.dp))
             }
             if (settings) SettingsDialog { settings = false }
             UpdateBanner()
             Spacer(Modifier.height(4.dp))
-            Text("Pick a game. Get a copy with a built-in speed slider.", color = Dim, fontSize = 14.sp)
+            Text("Pick a game. Get a copy with Speedhack and a memory editor.", color = Dim, fontSize = 14.sp)
             Spacer(Modifier.height(18.dp))
             Search(q) { q = it }
             Spacer(Modifier.height(12.dp))

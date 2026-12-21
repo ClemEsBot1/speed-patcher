@@ -6,6 +6,23 @@ public final class Native {
     public static native void setSkip(int n);    // present every Nth frame: 0 = auto, 1 = all
     public static native double fps();           // frames/s seen at eglSwapBuffers, 0 if none
     public static native void setScope(int s);   // 0 = game libs, 1 = + ART/libutils (Java time)
+    // ---- memory scanner / editor (all calls except the two scan* ones are cheap; run those off the UI thread) ----
+    public static native int memInit(String cacheDir);
+    public static native int scanFirst(int type, int cond, String a, String b);   // >=0 hits, 0 for snapshot; <0 error
+    public static native int scanNext(int cond, String a, String b);
+    public static native void scanCancel();
+    public static native double scanProgress();
+    public static native long resultCount();          // -2 = unknown-value snapshot taken
+    public static native boolean scanTruncated();
+    public static native boolean scanBusy();
+    public static native boolean hasScan();
+    public static native int scanType();
+    public static native void scanReset();
+    public static native int scanUndo();
+    public static native String resultRows(long from, int n);   // "addrHex\tcurrent\tprevious\n" per row
+    public static native String readValue(long addr, int type);
+    public static native int writeValue(long addr, int type, String v);
+    public static native int freeze(long addr, int type, String v, boolean on);
     static { System.loadLibrary("speedhack"); }
     static void init() {}
 }

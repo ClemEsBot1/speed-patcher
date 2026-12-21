@@ -13,6 +13,7 @@ import android.os.Bundle;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewConfiguration;
 import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
@@ -53,6 +54,7 @@ final class Overlay implements Application.ActivityLifecycleCallbacks {
         capIdx = prefs.getInt("cap", 0);
         skipIdx = prefs.getInt("skip", 0);
         apply();
+        try { Native.memInit(app.getCacheDir().getAbsolutePath()); } catch (Throwable ignored) {}
     }
 
     private void apply() {
@@ -265,6 +267,12 @@ final class Overlay implements Application.ActivityLifecycleCallbacks {
         }
         paintSkip(ss);
         card.addView(sk);
+        TextView mem = text(c, "MEMORY EDITOR  ▸", 12, ACCENT, true);
+        mem.setGravity(Gravity.CENTER); mem.setPadding(0, dp(11), 0, dp(11));
+        mem.setBackground(shape(0x1AB6FF3B, 12, 0x66B6FF3B));
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-1, -2); mp.topMargin = dp(14);
+        mem.setOnClickListener(v -> openMemory((Activity) c));
+        card.addView(mem, mp);
         card.addView(toggle(c, "Turbo", "Faster sleeps, vsync off. Raises real speed.", turbo, on -> { turbo = on; apply(); }));
         LinearLayout row = new LinearLayout(c);
         row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(0, dp(10), 0, 0);
@@ -284,6 +292,13 @@ final class Overlay implements Application.ActivityLifecycleCallbacks {
         });
         paintChips(cs);
         return card;
+    }
+
+    private void openMemory(final Activity a) {
+        final MemoryPanel p = new MemoryPanel(a);
+        final View[] holder = new View[1];
+        holder[0] = p.build(() -> { ViewGroup g = (ViewGroup) holder[0].getParent(); if (g != null) g.removeView(holder[0]); });
+        a.addContentView(holder[0], new FrameLayout.LayoutParams(-1, -1));
     }
 
     private interface Cb { void accept(boolean v); }

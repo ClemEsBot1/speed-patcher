@@ -1,6 +1,10 @@
-# Speed Patcher
+# Cheat Patcher (Cheat Engine for Android, no root)
 
-Android app (no root). Pick an installed game, it builds a copy with a speed engine and an in-game ⚡ panel, signs it, and installs it.
+Pick an installed game; the app builds a copy with a **speedhack** and a **Cheat Engine style memory editor** built in, signs it, and installs it.
+Tap the ⚡ bubble in the game:
+- **Speed**: 0.1x to 10000x, turbo (sleep scaling + vsync off), shown-frames skipping, real-speed estimate.
+- **Memory editor**: first/next scan (exact, bigger, smaller, between, unknown initial, changed, unchanged, increased, decreased, by value) over byte / 2 / 4 / 8 bytes / float / double, undo, results list, address list with edit and freeze.
+It edits the game's own process via `/proc/self/mem`, so no root is needed. It cannot touch other apps, and server-side values are out of reach.
 
 ## Layout
 - `app/` – the Speed Patcher app (Kotlin + Compose). Patches APKs on-device.

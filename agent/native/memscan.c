@@ -1,0 +1,316 @@
+// In-process memory scanner/editor (Cheat Engine style). Runs inside the patched game, so it
+// needs no root: it reads/writes this process through /proc/self/mem.
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
+
+enum { T_I8, T_I16, T_I32, T_I64, T_F32, T_F64 };
+enum { C_EXACT, C_BIGGER, C_SMALLER, C_BETWEEN, C_UNKNOWN, C_CHANGED, C_UNCHANGED, C_INC, C_DEC, C_INCBY, C_DECBY };
+static const int SZ[] = {1, 2, 4, 8, 4, 8};
+
+typedef struct { uint64_t addr, val; } Res;
+typedef struct { uint64_t lo, hi; } Reg;
+typedef struct { int64_t i; double d; } V;
+typedef struct { int cond, type; V a, b; double eps; } Q;
+
+#define CAP (3u * 1000 * 1000)
+#define BUFSZ (4u << 20)
+#define SNAP_MAX (768ull << 20)
+#define MAXREG 16384
+
+static int memfd = -1, rtype = T_I32, mode;   // mode: 0 none, 1 result list, 2 snapshot on disk
+static Res *res, *bak; static size_t nres, nbak;
+static uint8_t *buf, *buf2; static uintptr_t own_lo, own_hi;
+static char snap_path[600];
+static _Atomic int cancel_f, busy, truncated_f; static _Atomic uint64_t prog_done, prog_total;
+static Reg regs[MAXREG];
+
+static int inited;
+int ms_init(const char *dir) {
+  if (inited) return 0;
+  size_t total = 2ull * CAP * sizeof(Res) + 2ull * BUFSZ;
+  uint8_t *m = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (m == MAP_FAILED) return -1;
+  res = (Res *)m; bak = res + CAP; buf = (uint8_t *)(bak + CAP); buf2 = buf + BUFSZ;
+  own_lo = (uintptr_t)m; own_hi = own_lo + total;
+  memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC); if (memfd < 0) return -2;
+  snprintf(snap_path, sizeof snap_path, "%s/sh_snapshot.bin", dir ? dir : "/data/local/tmp");
+  return inited = 1, 0;
+}
+
+static ssize_t rd(uint64_t a, void *d, size_t n) { return pread64(memfd, d, n, (off64_t)a); }
+
+// ---------- value helpers ----------
+static V load(int t, const uint8_t *p) {
+  V v = {0, 0};
+  switch (t) {
+    case T_I8: v.i = *(const int8_t *)p; break;
+    case T_I16: { int16_t x; memcpy(&x, p, 2); v.i = x; break; }
+    case T_I32: { int32_t x; memcpy(&x, p, 4); v.i = x; break; }
+    case T_I64: memcpy(&v.i, p, 8); break;
+    case T_F32: { float x; memcpy(&x, p, 4); v.d = x; break; }
+    default: memcpy(&v.d, p, 8);
+  }
+  return v;
+}
+static void store(int t, V v, uint8_t *p) {
+  switch (t) {
+    case T_I8: *p = (uint8_t)v.i; break;
+    case T_I16: { int16_t x = (int16_t)v.i; memcpy(p, &x, 2); break; }
+    case T_I32: { int32_t x = (int32_t)v.i; memcpy(p, &x, 4); break; }
+    case T_I64: memcpy(p, &v.i, 8); break;
+    case T_F32: { float x = (float)v.d; memcpy(p, &x, 4); break; }
+    default: memcpy(p, &v.d, 8);
+  }
+}
+static int parse(int t, const char *s, V *v, double *eps) {
+  if (!s || !*s) return 0;
+  char *e; v->i = 0; v->d = 0;
+  if (t >= T_F32) {
+    v->d = strtod(s, &e);
+    if (e == s) return 0;
+    if (eps) { int dec = 0; const char *dot = strchr(s, '.'); if (dot) for (dot++; *dot >= '0' && *dot <= '9'; dot++) dec++; *eps = 0.5 * pow(10, -dec); }
+  } else { v->i = strtoll(s, &e, 0); if (e == s) return 0; }
+  return 1;
+}
+static void fmt(int t, const uint8_t *p, char *o, size_t n) {
+  V v = load(t, p);
+  if (t == T_F32) snprintf(o, n, "%.6g", v.d); else if (t == T_F64) snprintf(o, n, "%.10g", v.d); else snprintf(o, n, "%lld", (long long)v.i);
+}
+
+static int test(const Q *q, V cur, V prev) {
+  int fl = q->type >= T_F32; const V *a = &q->a, *b = &q->b;
+  if (fl) {
+    double c = cur.d, p = prev.d, e = q->eps; if (c != c) return 0;
+    switch (q->cond) {
+      case C_EXACT: return fabs(c - a->d) < e;
+      case C_BIGGER: return c > a->d; case C_SMALLER: return c < a->d;
+      case C_BETWEEN: return c >= a->d && c <= b->d;
+      case C_CHANGED: return fabs(c - p) > 1e-9 * (fabs(p) + 1); case C_UNCHANGED: return fabs(c - p) <= 1e-9 * (fabs(p) + 1);
+      case C_INC: return c > p; case C_DEC: return c < p;
+      case C_INCBY: return fabs(c - p - a->d) < e; case C_DECBY: return fabs(p - c - a->d) < e;
+    }
+  } else {
+    int64_t c = cur.i, p = prev.i;
+    switch (q->cond) {
+      case C_EXACT: return c == a->i; case C_BIGGER: return c > a->i; case C_SMALLER: return c < a->i;
+      case C_BETWEEN: return c >= a->i && c <= b->i;
+      case C_CHANGED: return c != p; case C_UNCHANGED: return c == p; case C_INC: return c > p; case C_DEC: return c < p;
+      case C_INCBY: return c - p == a->i; case C_DECBY: return p - c == a->i;
+    }
+  }
+  return 0;
+}
+
+// ---------- regions ----------
+static size_t list_regions(void) {
+  FILE *f = fopen("/proc/self/maps", "r"); if (!f) return 0;
+  char l[600]; size_t n = 0;
+  while (fgets(l, sizeof l, f) && n < MAXREG) {
+    unsigned long lo, hi; char pr[8], path[400] = "";
+    if (sscanf(l, "%lx-%lx %7s %*s %*s %*s %399[^\n]", &lo, &hi, pr, path) < 3) continue;
+    if (pr[0] != 'r' || pr[1] != 'w') continue;
+    const char *p = path; while (*p == ' ') p++;
+    if (!strncmp(p, "/dev/", 5) || !strncmp(p, "[vvar", 5) || !strncmp(p, "[vsys", 5) || strstr(p, "/memfd:") || strstr(p, "dmabuf")) continue;
+    regs[n].lo = lo; regs[n].hi = hi; n++;
+  }
+  fclose(f); return n;
+}
+static int overlaps_own(uint64_t a, uint64_t n) { return a < own_hi && a + n > own_lo; }
+
+// read [a,a+n) into dst; unreadable pages are skipped by returning the readable prefix chunks via callback
+typedef int (*Chunk)(uint64_t base, const uint8_t *p, size_t len, void *ctx);
+static void walk(uint64_t lo, uint64_t hi, Chunk cb, void *ctx) {
+  for (uint64_t a = lo; a < hi && !atomic_load(&cancel_f); a += BUFSZ) {
+    size_t n = hi - a < BUFSZ ? hi - a : BUFSZ;
+    if (overlaps_own(a, n)) { atomic_fetch_add(&prog_done, n); continue; }
+    ssize_t g = rd(a, buf, n);
+    if (g == (ssize_t)n) { if (cb(a, buf, n, ctx)) return; }
+    else for (uint64_t p = a; p < a + n; p += 4096) {                 // some page vanished: go page by page
+      ssize_t gp = rd(p, buf, 4096); if (gp > 0 && cb(p, buf, gp, ctx)) return;
+    }
+    atomic_fetch_add(&prog_done, n);
+  }
+}
+
+// ---------- first scan ----------
+typedef struct { Q q; int snap; } FirstCtx;
+static int first_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
+  FirstCtx *x = c; int sz = SZ[x->q.type]; V zero = {0, 0};
+  if (x->snap) {                                 // unknown initial value: dump to disk
+    int fd = open(snap_path, O_WRONLY | O_APPEND | O_CREAT, 0600); if (fd < 0) return 1;
+    uint64_t h[2] = {base, len}; ssize_t w1 = write(fd, h, 16), w2 = write(fd, p, len); close(fd);
+    if (w1 != 16 || w2 != (ssize_t)len) return 1; return 0;
+  }
+  for (size_t i = 0; i + sz <= len; i += sz) {
+    V cur = load(x->q.type, p + i);
+    if (test(&x->q, cur, zero)) {
+      if (nres >= CAP) { atomic_store(&truncated_f, 1); return 1; }
+      res[nres].addr = base + i; res[nres].val = 0; memcpy(&res[nres].val, p + i, sz); nres++;
+    }
+  }
+  return 0;
+}
+
+int ms_first(int type, int cond, const char *a, const char *b) {
+  if (!inited || atomic_exchange(&busy, 1)) return -3;
+  Q q = {.cond = cond, .type = type, .eps = 0.5};
+  int ok = cond == C_UNKNOWN || parse(type, a, &q.a, &q.eps);
+  if (ok && cond == C_BETWEEN) ok = parse(type, b, &q.b, 0);
+  if (!ok) { atomic_store(&busy, 0); return -4; }
+  nres = 0; mode = 0; rtype = type; atomic_store(&truncated_f, 0); atomic_store(&cancel_f, 0); unlink(snap_path);
+  size_t nr = list_regions(); uint64_t tot = 0; for (size_t i = 0; i < nr; i++) tot += regs[i].hi - regs[i].lo;
+  if (cond == C_UNKNOWN && tot > SNAP_MAX) { atomic_store(&busy, 0); return -2; }
+  atomic_store(&prog_done, 0); atomic_store(&prog_total, tot ? tot : 1);
+  FirstCtx x = {q, cond == C_UNKNOWN};
+  for (size_t i = 0; i < nr && !atomic_load(&cancel_f); i++) walk(regs[i].lo, regs[i].hi, first_chunk, &x);
+  mode = x.snap ? 2 : 1; nbak = 0;
+  int r = atomic_load(&cancel_f) ? -5 : (x.snap ? 0 : (int)nres);
+  atomic_store(&busy, 0); return r;
+}
+
+// ---------- next scan ----------
+int ms_next(int cond, const char *a, const char *b) {
+  if (!inited || mode == 0 || atomic_exchange(&busy, 1)) return -3;
+  int type = rtype; Q q = {.cond = cond, .type = type, .eps = 0.5};
+  int ok = !(cond == C_EXACT || cond == C_BIGGER || cond == C_SMALLER || cond == C_BETWEEN || cond == C_INCBY || cond == C_DECBY) || parse(type, a, &q.a, &q.eps);
+  if (ok && cond == C_BETWEEN) ok = parse(type, b, &q.b, 0);
+  if (!ok) { atomic_store(&busy, 0); return -4; }
+  atomic_store(&cancel_f, 0); int sz = SZ[type];
+  if (mode == 1) {
+    memcpy(bak, res, nres * sizeof(Res)); nbak = nres;                        // undo buffer
+    atomic_store(&prog_done, 0); atomic_store(&prog_total, nres ? nres : 1);
+    uint64_t wlo = 0, whi = 0; size_t w = 0;
+    for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
+      uint64_t ad = res[i].addr;
+      if (!(ad >= wlo && ad + sz <= whi)) {
+        wlo = ad & ~4095ull; ssize_t g = rd(wlo, buf, BUFSZ);
+        if (g < (ssize_t)(ad - wlo + sz)) { g = rd(wlo, buf, 4096); if (g < (ssize_t)(ad - wlo + sz)) { whi = 0; wlo = 0; continue; } }
+        whi = wlo + g;
+      }
+      V cur = load(type, buf + (ad - wlo)), prev = load(type, (const uint8_t *)&res[i].val);
+      if (test(&q, cur, prev)) { res[w].addr = ad; res[w].val = 0; memcpy(&res[w].val, buf + (ad - wlo), sz); w++; }
+      if ((i & 0xFFFF) == 0) atomic_store(&prog_done, i);
+    }
+    nres = w;
+  } else {                                                                     // compare against the disk snapshot
+    int fd = open(snap_path, O_RDONLY); if (fd < 0) { atomic_store(&busy, 0); return -6; }
+    off_t size = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
+    atomic_store(&prog_done, 0); atomic_store(&prog_total, size > 0 ? size : 1); nres = 0; atomic_store(&truncated_f, 0);
+    uint64_t h[2];
+    while (read(fd, h, 16) == 16 && !atomic_load(&cancel_f)) {
+      for (uint64_t off = 0; off < h[1]; off += BUFSZ) {
+        size_t n = h[1] - off < BUFSZ ? h[1] - off : BUFSZ;
+        ssize_t fr = read(fd, buf2, n); if (fr != (ssize_t)n) goto done;
+        ssize_t g = rd(h[0] + off, buf, n);
+        if (g == (ssize_t)n) for (size_t i = 0; i + sz <= n; i += sz) {
+          V cur = load(type, buf + i), prev = load(type, buf2 + i);
+          if (test(&q, cur, prev)) {
+            if (nres >= CAP) { atomic_store(&truncated_f, 1); goto done; }
+            res[nres].addr = h[0] + off + i; res[nres].val = 0; memcpy(&res[nres].val, buf + i, sz); nres++;
+          }
+        }
+        atomic_fetch_add(&prog_done, n);
+      }
+    }
+  done:
+    close(fd); unlink(snap_path); mode = 1; nbak = 0;
+  }
+  int r = atomic_load(&cancel_f) ? -5 : (int)nres;
+  atomic_store(&busy, 0); return r;
+}
+
+void ms_cancel(void) { atomic_store(&cancel_f, 1); }
+double ms_progress(void) { uint64_t t = atomic_load(&prog_total); return t ? (double)atomic_load(&prog_done) / t : 0; }
+long ms_count(void) { return mode == 1 ? (long)nres : mode == 2 ? -2 : 0; }
+int ms_truncated(void) { return atomic_load(&truncated_f); }
+int ms_busy(void) { return atomic_load(&busy); }
+int ms_type(void) { return rtype; }
+int ms_has_scan(void) { return mode != 0; }
+void ms_reset(void) { if (atomic_load(&busy)) return; nres = 0; nbak = 0; mode = 0; unlink(snap_path); }
+int ms_undo(void) {
+  if (atomic_load(&busy) || !nbak || mode != 1) return -1;
+  memcpy(res, bak, nbak * sizeof(Res)); nres = nbak; nbak = 0; return (int)nres;
+}
+
+// ---------- rows / read / write ----------
+int ms_read(uint64_t a, int t, char *out, size_t n) {
+  uint8_t b[8]; if (rd(a, b, SZ[t]) != SZ[t]) { snprintf(out, n, "??"); return -1; }
+  fmt(t, b, out, n); return 0;
+}
+// "addrhex\tcurrent\tprevious\n" per row
+long ms_rows(long from, long cnt, char *out, size_t outsz) {
+  if (atomic_load(&busy) || mode != 1) return 0;
+  size_t used = 0; long rows = 0;
+  for (long i = from; i < from + cnt && (size_t)i < nres; i++) {
+    char cur[48], prev[48]; ms_read(res[i].addr, rtype, cur, sizeof cur); fmt(rtype, (const uint8_t *)&res[i].val, prev, sizeof prev);
+    int w = snprintf(out + used, outsz - used, "%llx\t%s\t%s\n", (unsigned long long)res[i].addr, cur, prev);
+    if (w < 0 || used + w >= outsz) break; used += w; rows++;
+  }
+  return rows;
+}
+int ms_write(uint64_t a, int t, const char *text) {
+  V v; if (!parse(t, text, &v, 0)) return -4;
+  uint8_t b[8] = {0}; store(t, v, b);
+  return pwrite64(memfd, b, SZ[t], (off64_t)a) == SZ[t] ? 0 : -1;
+}
+
+// ---------- freeze ----------
+typedef struct { uint64_t addr; int type, on; uint8_t raw[8]; } Frz;
+static Frz fz[256]; static pthread_t fz_t; static int fz_run; static pthread_mutex_t fz_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *fz_loop(void *a) {
+  (void)a;
+  for (;;) {
+    pthread_mutex_lock(&fz_mu);
+    for (int i = 0; i < 256; i++) if (fz[i].on) pwrite64(memfd, fz[i].raw, SZ[fz[i].type], (off64_t)fz[i].addr);
+    pthread_mutex_unlock(&fz_mu); usleep(25000);
+  }
+  return 0;
+}
+int ms_freeze(uint64_t a, int t, const char *text, int on) {
+  pthread_mutex_lock(&fz_mu); int slot = -1, free_ = -1;
+  for (int i = 0; i < 256; i++) { if (fz[i].on && fz[i].addr == a) slot = i; if (!fz[i].on && free_ < 0) free_ = i; }
+  int rc = 0;
+  if (!on) { if (slot >= 0) fz[slot].on = 0; }
+  else {
+    V v; if (!parse(t, text, &v, 0)) rc = -4;
+    else if ((slot = slot >= 0 ? slot : free_) < 0) rc = -7;
+    else { fz[slot].addr = a; fz[slot].type = t; memset(fz[slot].raw, 0, 8); store(t, v, fz[slot].raw); fz[slot].on = 1; }
+  }
+  pthread_mutex_unlock(&fz_mu);
+  if (on && rc == 0 && !fz_run) { fz_run = 1; pthread_create(&fz_t, 0, fz_loop, 0); pthread_detach(fz_t); }
+  return rc;
+}
+
+#ifdef __ANDROID__
+#define J(n) JNIEXPORT JNICALL Java_sh_agent_Native_##n
+static const char *S(JNIEnv *e, jstring s) { return s ? (*e)->GetStringUTFChars(e, s, 0) : 0; }
+static void R(JNIEnv *e, jstring s, const char *c) { if (s && c) (*e)->ReleaseStringUTFChars(e, s, c); }
+jint J(memInit)(JNIEnv *e, jclass c, jstring d) { const char *s = S(e, d); int r = ms_init(s); R(e, d, s); return r; }
+jint J(scanFirst)(JNIEnv *e, jclass c, jint t, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_first(t, k, x, y); R(e, a, x); R(e, b, y); return r; }
+jint J(scanNext)(JNIEnv *e, jclass c, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_next(k, x, y); R(e, a, x); R(e, b, y); return r; }
+void J(scanCancel)(JNIEnv *e, jclass c) { ms_cancel(); }
+jdouble J(scanProgress)(JNIEnv *e, jclass c) { return ms_progress(); }
+jlong J(resultCount)(JNIEnv *e, jclass c) { return ms_count(); }
+jboolean J(scanTruncated)(JNIEnv *e, jclass c) { return ms_truncated(); }
+jboolean J(scanBusy)(JNIEnv *e, jclass c) { return ms_busy(); }
+jboolean J(hasScan)(JNIEnv *e, jclass c) { return ms_has_scan(); }
+jint J(scanType)(JNIEnv *e, jclass c) { return ms_type(); }
+void J(scanReset)(JNIEnv *e, jclass c) { ms_reset(); }
+jint J(scanUndo)(JNIEnv *e, jclass c) { return ms_undo(); }
+jstring J(resultRows)(JNIEnv *e, jclass c, jlong from, jint n) { static char out[1 << 16]; out[0] = 0; ms_rows(from, n, out, sizeof out); return (*e)->NewStringUTF(e, out); }
+jstring J(readValue)(JNIEnv *e, jclass c, jlong a, jint t) { char o[48]; ms_read((uint64_t)a, t, o, sizeof o); return (*e)->NewStringUTF(e, o); }
+jint J(writeValue)(JNIEnv *e, jclass c, jlong a, jint t, jstring v) { const char *s = S(e, v); int r = ms_write((uint64_t)a, t, s); R(e, v, s); return r; }
+jint J(freeze)(JNIEnv *e, jclass c, jlong a, jint t, jstring v, jboolean on) { const char *s = S(e, v); int r = ms_freeze((uint64_t)a, t, s, on); R(e, v, s); return r; }
+#endif
