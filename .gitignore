@@ -1,0 +1,10 @@
+build/
+.gradle/
+local.properties
+.idea/
+*.iml
+graphify-out/
+.kotlin/
+keys/
+app/src/main/assets/sign.pk8
+releases/

@@ -1,0 +1,74 @@
+name: Release
+
+# Every push to main that touches the app or the agent builds, signs and publishes a new release.
+# Manual run: Actions tab -> Release -> Run workflow (optional release notes).
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', 'agent/**', '*.gradle.kts', 'gradle.properties', '.github/workflows/release.yml']
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: Release notes
+        default: ''
+
+concurrency: { group: release, cancel-in-progress: false }
+permissions: { contents: write }
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+
+      - uses: android-actions/setup-android@v3
+        with: { packages: 'platforms;android-35 build-tools;35.0.0' }
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Signing keys from secrets
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          GAME_SIGN_PK8_B64: ${{ secrets.GAME_SIGN_PK8_B64 }}
+        run: |
+          for v in RELEASE_KEYSTORE_B64 RELEASE_KEYSTORE_PASSWORD GAME_SIGN_PK8_B64; do
+            [ -n "${!v}" ] || { echo "::error::Missing repo secret $v (Settings > Secrets and variables > Actions)"; exit 1; }
+          done
+          mkdir -p keys
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > keys/release.p12
+          echo "$GAME_SIGN_PK8_B64" | base64 -d > app/src/main/assets/sign.pk8
+
+      - name: Next version
+        run: |
+          CUR=$(grep -oP '"versionCode":\s*\K\d+' update.json 2>/dev/null || echo 2)
+          echo "VC=$((CUR + 1))" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+        run: ./gradlew :app:assembleRelease --no-daemon -PversionCode=$VC -PversionName=1.$VC
+
+      - name: Verify signature
+        run: $ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.inputs.notes }}
+        run: |
+          [ -n "$NOTES" ] || NOTES=$(git log -1 --pretty=%s)
+          APK=SpeedPatcher-$VC.apk
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          gh release create "v1.$VC" "$APK" --title "Speed Patcher 1.$VC" --notes "$NOTES"
+          jq -n --argjson c "$VC" --arg n "1.$VC" --arg a "https://github.com/${{ github.repository }}/releases/download/v1.$VC/$APK" \
+                --arg s "$SHA" --arg t "$NOTES" '{versionCode:$c,versionName:$n,apk:$a,sha256:$s,notes:$t}' > update.json
+          git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          git commit -m "Release 1.$VC [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main
