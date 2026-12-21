@@ -210,7 +210,7 @@ final class MemoryPanel {
         nextBtn.setAlpha(scanned && !busy ? 1f : 0.4f); undoBtn.setAlpha(scanned && !busy ? 1f : 0.4f);
         long cnt = Native.resultCount();
         found.setText(busy ? "Scanning…" : cnt == -2 ? "Snapshot saved. Change the value in game, then Next Scan." : !scanned ? "Found: 0"
-                : "Found: " + n(cnt) + (Native.scanTruncated() ? "+  (limit reached, narrow it down)" : ""));
+                : "Found: " + n(cnt) + (Native.scanTruncated() ? "+  (stopped early: device is low on memory)" : ""));
         resAdapter.refresh(); tabAdapter.notifyDataSetChanged();
     }
 
@@ -285,7 +285,7 @@ final class MemoryPanel {
     private final class ResAdapter extends BaseAdapter {
         private final java.util.HashMap<Integer, String[][]> pages = new java.util.HashMap<>();
         void refresh() { pages.clear(); notifyDataSetChanged(); }
-        @Override public int getCount() { long c = Native.resultCount(); return c < 0 || Native.scanBusy() ? 0 : (int) Math.min(c, 5000); }
+        @Override public int getCount() { long c = Native.resultCount(); return c < 0 || Native.scanBusy() ? 0 : (int) Math.min(c, Integer.MAX_VALUE); }
         @Override public Object getItem(int i) { return null; }
         @Override public long getItemId(int i) { return i; }
         private String[] row(int i) {

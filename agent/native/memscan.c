@@ -11,6 +11,7 @@
 #include <string.h>
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -32,14 +33,13 @@ typedef struct { uint64_t lo, hi; } Reg;
 typedef struct { int64_t i; double d; } V;
 typedef struct { int cond, type; V a, b; double eps; } Q;
 
-#define CAP (4u * 1000 * 1000)
 #define BUFSZ (4u << 20)
-#define SNAP_MAX (768ull << 20)
 #define MAXREG 16384
 
 static int memfd = -1, rtype = T_I32, mode;   // mode: 0 none, 1 result list, 2 snapshot on disk
 static Res *res, *bak; static size_t nres, nbak;
-static uint8_t *buf, *buf2; static uintptr_t own_lo, own_hi;
+static uint8_t *buf, *buf2; static size_t cap;      // cap = result slots reserved (virtual); pages are only committed when used
+static uintptr_t own_lo[2], own_hi[2];
 static char snap_path[600];
 static _Atomic int cancel_f, busy, truncated_f; static _Atomic uint64_t prog_done, prog_total;
 static Reg regs[MAXREG];
@@ -66,11 +66,16 @@ int ms_init(const char *dir) {
   if (inited) return 0;
   init_step = 1;
   if (!res) {
-    size_t total = 2ull * CAP * sizeof(Res) + 2ull * BUFSZ;
-    uint8_t *m = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    // Reserve address space, not memory: results are only paid for as they are stored. Bigger on 64-bit.
+    size_t want = sizeof(void *) == 8 ? (16ull << 30) : (192ull << 20), got_sz = 0; uint8_t *m = MAP_FAILED;
+    for (; want >= (64ull << 20); want >>= 1) {
+      m = mmap(0, 2 * want + 2ull * BUFSZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+      if (m != MAP_FAILED) { got_sz = want; break; }
+    }
     if (m == MAP_FAILED) { init_errno = errno; return -1; }
-    res = (Res *)m; bak = res + CAP; buf = (uint8_t *)(bak + CAP); buf2 = buf + BUFSZ;
-    own_lo = (uintptr_t)m; own_hi = own_lo + total;
+    cap = got_sz / sizeof(Res);
+    res = (Res *)m; bak = res + cap; buf = (uint8_t *)(bak + cap); buf2 = buf + BUFSZ;
+    own_lo[0] = (uintptr_t)m; own_hi[0] = own_lo[0] + 2 * got_sz + 2ull * BUFSZ;
   }
   init_step = 2;
   volatile int probe = 0x5afe; int got = 0;
@@ -171,7 +176,15 @@ static size_t list_regions(void) {
   }
   fclose(f); return n;
 }
-static int overlaps_own(uint64_t a, uint64_t n) { return a < own_hi && a + n > own_lo; }
+static int overlaps_own(uint64_t a, uint64_t n) { return a < own_hi[0] && a + n > own_lo[0]; }
+
+// stop before the OS kills the game for eating all RAM
+static int low_mem(void) {
+  FILE *f = fopen("/proc/meminfo", "r"); if (!f) return 0;
+  char l[128]; long kb = -1;
+  while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld kB", &kb) == 1) break;
+  fclose(f); return kb >= 0 && kb < 350 * 1024;
+}
 
 // read [a,a+n) into dst; unreadable pages are skipped by returning the readable prefix chunks via callback
 typedef int (*Chunk)(uint64_t base, const uint8_t *p, size_t len, void *ctx);
@@ -189,7 +202,7 @@ static void walk(uint64_t lo, uint64_t hi, Chunk cb, void *ctx) {
 }
 
 // ---------- first scan ----------
-typedef struct { Q q[6]; int use[6]; size_t cnt[6], quota[6]; int snap; } FirstCtx;
+typedef struct { Q q[6]; int use[6]; int snap; } FirstCtx;
 static int first_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
   FirstCtx *x = c; V zero = {0, 0};
   if (x->snap) {                                 // unknown initial value: dump to disk
@@ -203,9 +216,8 @@ static int first_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
     for (size_t i = 0; i + sz <= len; i += sz) {
       V cur = load(t, p + i);
       if (!test(&x->q[t], cur, zero)) continue;
-      if (x->cnt[t] >= x->quota[t]) { atomic_store(&truncated_f, 1); x->use[t] = 0; break; }
-      if (nres >= CAP) { atomic_store(&truncated_f, 1); return 1; }
-      res[nres].addr = PACK(base + i, t); res[nres].val = 0; memcpy(&res[nres].val, p + i, sz); nres++; x->cnt[t]++;
+      if (nres >= cap || ((nres & 0x3FFFFF) == 0x3FFFFF && low_mem())) { atomic_store(&truncated_f, 1); return 1; }
+      res[nres].addr = PACK(base + i, t); res[nres].val = 0; memcpy(&res[nres].val, p + i, sz); nres++;
     }
   }
   return 0;
@@ -234,17 +246,19 @@ int ms_first(int type, int cond, const char *a, const char *b) {
   if (type == T_ALL && cond == C_UNKNOWN) { atomic_store(&busy, 0); return -8; }
   if (cond == C_UNKNOWN) { x.use[type] = 1; x.q[type] = (Q){.cond = cond, .type = type, .eps = 0.5}; }
   else if (!prep(type, cond, a, b, x.q, x.use)) { atomic_store(&busy, 0); return -4; }
-  static const size_t QUOTA[] = {500000, 700000, 1500000, 1000000, 1500000, 1000000};
-  for (int t = 0; t < 6; t++) x.quota[t] = type == T_ALL ? QUOTA[t] : CAP;
   x.snap = cond == C_UNKNOWN;
   nres = 0; mode = 0; rtype = type; atomic_store(&truncated_f, 0); atomic_store(&cancel_f, 0); unlink(snap_path);
   size_t nr = list_regions(); uint64_t tot = 0; for (size_t i = 0; i < nr; i++) tot += regs[i].hi - regs[i].lo;
-  if (x.snap && tot > SNAP_MAX) { atomic_store(&busy, 0); return -2; }
+  if (x.snap) {                                   // unknown initial value is limited by free storage only
+    struct statvfs sv; char dir[600]; snprintf(dir, sizeof dir, "%s", snap_path); char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
+    uint64_t freeb = statvfs(dir, &sv) == 0 ? (uint64_t)sv.f_bavail * sv.f_frsize : 0;
+    if (freeb < 300ull << 20 || tot > freeb - (256ull << 20)) { atomic_store(&busy, 0); return -2; }
+  }
   atomic_store(&prog_done, 0); atomic_store(&prog_total, tot ? tot : 1);
   for (size_t i = 0; i < nr && !atomic_load(&cancel_f); i++) walk(regs[i].lo, regs[i].hi, first_chunk, &x);
   if (type == T_ALL && nres > 1) qsort(res, nres, sizeof(Res), cmp_res);      // keep address order for next scans
   mode = x.snap ? 2 : 1; nbak = 0;
-  int r = atomic_load(&cancel_f) ? -5 : (x.snap ? 0 : (int)nres);
+  int r = atomic_load(&cancel_f) ? -5 : (x.snap ? 0 : nres > 2147483647u ? 2147483647 : (int)nres);
   atomic_store(&busy, 0); return r;
 }
 
@@ -255,7 +269,7 @@ int ms_next(int cond, const char *a, const char *b) {
   if (!prep(rtype, cond, a, b, q, use)) { atomic_store(&busy, 0); return -4; }
   atomic_store(&cancel_f, 0);
   if (mode == 1) {
-    memcpy(bak, res, nres * sizeof(Res)); nbak = nres;                        // undo buffer
+    if (nres <= 16000000) { memcpy(bak, res, nres * sizeof(Res)); nbak = nres; } else nbak = 0;   // undo only when it fits comfortably
     atomic_store(&prog_done, 0); atomic_store(&prog_total, nres ? nres : 1);
     uint64_t wlo = 0, whi = 0; size_t w = 0;
     for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
@@ -285,7 +299,7 @@ int ms_next(int cond, const char *a, const char *b) {
         if (g == (ssize_t)n) for (size_t i = 0; i + sz <= n; i += sz) {
           V cur = load(type, buf + i), prev = load(type, buf2 + i);
           if (test(&q[type], cur, prev)) {
-            if (nres >= CAP) { atomic_store(&truncated_f, 1); goto done; }
+            if (nres >= cap || ((nres & 0x3FFFFF) == 0x3FFFFF && low_mem())) { atomic_store(&truncated_f, 1); goto done; }
             res[nres].addr = PACK(h[0] + off + i, type); res[nres].val = 0; memcpy(&res[nres].val, buf + i, sz); nres++;
           }
         }
