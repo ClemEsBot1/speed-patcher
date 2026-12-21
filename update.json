@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "1.5",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.5/SpeedPatcher-5.apk",
-  "sha256": "60763a1e186e24d2c8a9d5d0c3a0f1ca60d8adb1b71365f0b5a430799a612ac3",
-  "notes": "Memory editor: fall back to process_vm_readv/writev when /proc/self/mem is unavailable; retry init and report why"
+  "versionCode": 6,
+  "versionName": "1.6",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.6/SpeedPatcher-6.apk",
+  "sha256": "47f32871298a9c35272835295588cbcbbbcacfb3587134bfe412c883f5b91208",
+  "notes": "Memory editor: scan all value types at once (default), show type per result; include ART heap (ashmem) regions"
 }
