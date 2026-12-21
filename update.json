@@ -1,7 +1,7 @@
 {
-  "versionCode": 6,
-  "versionName": "1.6",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.6/SpeedPatcher-6.apk",
-  "sha256": "47f32871298a9c35272835295588cbcbbbcacfb3587134bfe412c883f5b91208",
-  "notes": "Memory editor: scan all value types at once (default), show type per result; include ART heap (ashmem) regions"
+  "versionCode": 7,
+  "versionName": "1.7",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.7/SpeedPatcher-7.apk",
+  "sha256": "4a7c05307daae431259af2ac7ea6ddbcb43488ce1598685f779020662bc286ff",
+  "notes": "Memory editor: remove result limits (results grow with available RAM; stop only when the device runs low); unknown-value scan limited only by free storage"
 }
