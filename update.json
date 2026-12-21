@@ -1,7 +1,7 @@
 {
-  "versionCode": 8,
-  "versionName": "1.8",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.8/SpeedPatcher-8.apk",
-  "sha256": "91f7e7d27ee04c0e208d71df0a346e87fe5704feb548a168e40ef2123cbe31eb",
-  "notes": "Per-game patches: bundled profiles injected into the game, in-game Money Finder (BigDouble-aware, handles K/M/B/T/aa suffixes and hidden decimals), Idle Miner Tycoon profile"
+  "versionCode": 9,
+  "versionName": "1.9",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.9/SpeedPatcher-9.apk",
+  "sha256": "32d7f922b0b9d036e327bba28b1e11fe69d34e3f49ab1cc8a41de3e90ca6921e",
+  "notes": "Money finder: search survives closing the window (resume dialog), quick narrowing (went up/down/same/changed) for BigDouble, wrong answers no longer wipe the list"
 }
