@@ -32,4 +32,14 @@ int main(int argc,char**argv){
   // unknown initial value -> changed
   int32_t *u=arr+3000; u[0]=10; ms_reset(); r=ms_first(2,4,0,0); printf("snapshot: %d\n", r); assert(r==0);
   u[0]=11; r=ms_next(5,0,0); printf("snapshot changed: %d hits\n", r); assert(has((uint64_t)&u[0]));
+  // all types at once: the same 100 stored as int, short, float and double must all be found, with their types
+  { ms_reset(); int32_t *m=arr+5000; m[0]=100; ((int16_t*)(m+2))[0]=100; ((float*)(m+4))[0]=100.0f; ((double*)(m+6))[0]=100.0;
+    r=ms_first(6,0,"100",0); printf("all types 100: %d hits\n", r);
+    static char o[1<<20]; long n=ms_rows(0,r>20000?20000:r,o,sizeof o); (void)n;
+    char k[4][64]; snprintf(k[0],64,"%llx\t100\t100\t2\n",(unsigned long long)(uintptr_t)&m[0]); snprintf(k[1],64,"%llx\t100\t100\t1\n",(unsigned long long)(uintptr_t)(m+2));
+    snprintf(k[2],64,"%llx\t100\t100\t4\n",(unsigned long long)(uintptr_t)(m+4)); snprintf(k[3],64,"%llx\t100\t100\t5\n",(unsigned long long)(uintptr_t)(m+6));
+    for(int i=0;i<4;i++){ assert(strstr(o,k[i])); }
+    ((float*)(m+4))[0]=250.5f; m[0]=7; r=ms_next(5,0,0); printf("changed (all types): %d\n", r);
+    snprintf(k[2],64,"%llx\t250.5\t250.5\t4\n",(unsigned long long)(uintptr_t)(m+4)); ms_rows(0,r>20000?20000:r,o,sizeof o); assert(strstr(o,k[2]));
+    assert(ms_first(6,0,"1.5",0)>=0); assert(ms_first(6,4,0,0)==-8); }
   puts("PASS"); return 0; }

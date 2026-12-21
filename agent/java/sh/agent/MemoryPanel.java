@@ -26,7 +26,8 @@ import java.util.ArrayList;
 /** Cheat Engine style scanner/editor: results list, scan controls, saved address list. */
 final class MemoryPanel {
     private static final int BG = 0xF2101114, CARD = 0xFF1A1C22, EDGE = 0x33FFFFFF, ACCENT = 0xFFB6FF3B, DIM = 0xFF8A8F9C, TXT = 0xFFF2F4F8, BAD = 0xFFFF6B6B;
-    private static final String[] TYPES = {"Byte", "2 Bytes", "4 Bytes", "8 Bytes", "Float", "Double"};
+    private static final String[] TYPES = {"Byte", "2 Bytes", "4 Bytes", "8 Bytes", "Float", "Double", "All types"};
+    private static final String[] SHORT = {"1B", "2B", "4B", "8B", "Float", "Dbl"};
     private static final String[] FIRST = {"Exact Value", "Bigger than...", "Smaller than...", "Value between...", "Unknown initial value"};
     private static final int[] FIRST_C = {0, 1, 2, 3, 4};
     private static final String[] NEXT = {"Exact Value", "Bigger than...", "Smaller than...", "Value between...", "Increased value", "Decreased value", "Changed value", "Unchanged value", "Increased value by...", "Decreased value by..."};
@@ -40,7 +41,7 @@ final class MemoryPanel {
     private final Activity act;
     private final float density;
     private final ArrayList<Entry> table = new ArrayList<>();
-    private int typeIdx = 2, condIdx = 0;
+    private int typeIdx = 6, condIdx = 0;      // default: scan every type at once
     private boolean scanned;
 
     private FrameLayout root;
@@ -117,6 +118,7 @@ final class MemoryPanel {
         results.addView(cancel);
         LinearLayout rh = new LinearLayout(act); rh.setPadding(dp(8), dp(6), dp(8), dp(4));
         rh.addView(tv("ADDRESS", 10, DIM, true, false), new LinearLayout.LayoutParams(0, -2, 1.1f));
+        rh.addView(tv("TYPE", 10, DIM, true, false), new LinearLayout.LayoutParams(0, -2, 0.55f));
         rh.addView(tv("VALUE", 10, DIM, true, false), new LinearLayout.LayoutParams(0, -2, 1));
         rh.addView(tv("PREVIOUS", 10, DIM, true, false), new LinearLayout.LayoutParams(0, -2, 1));
         results.addView(rh);
@@ -243,7 +245,8 @@ final class MemoryPanel {
             final int r = first ? Native.scanFirst(t, c, a, b) : Native.scanNext(c, a, b);
             UI.post(() -> {
                 if (r == -2) toast("Too much memory for an unknown-value scan. Use an exact value first.");
-                else if (r == -4) toast("Invalid value");
+                else if (r == -4) toast("That value does not fit the chosen type");
+                else if (r == -8) toast("Unknown initial value needs a specific type, not All types");
                 else if (r == -5) toast("Cancelled");
                 else if (r == -3) toast(Native.scanBusy() ? "A scan is already running" : "Memory editor not ready: " + Native.memError() + (Native.hasScan() ? "" : ". Try NEW SCAN."));
                 else if (r < 0) toast("Scan failed (" + r + ")");
@@ -290,23 +293,26 @@ final class MemoryPanel {
             if (rows == null) {
                 String[] lines = Native.resultRows((long) page * 100, 100).split("\n");
                 rows = new String[lines.length][];
-                for (int k = 0; k < lines.length; k++) rows[k] = lines[k].split("\t");
+                for (int k = 0; k < lines.length; k++) rows[k] = lines[k].split("\t");   // addr, current, previous, type
                 pages.put(page, rows);
             }
-            int k = i % 100; return k < rows.length && rows[k].length == 3 ? rows[k] : new String[]{"?", "?", "?"};
+            int k = i % 100; return k < rows.length && rows[k].length == 4 ? rows[k] : new String[]{"?", "?", "?", "2"};
         }
         @Override public View getView(final int i, View cv, ViewGroup p) {
             LinearLayout r = cv instanceof LinearLayout ? (LinearLayout) cv : null;
             if (r == null) {
                 r = new LinearLayout(act); r.setPadding(dp(8), dp(9), dp(8), dp(9));
                 r.addView(tv("", 12, ACCENT, false, true), new LinearLayout.LayoutParams(0, -2, 1.1f));
+                r.addView(tv("", 11, DIM, true, false), new LinearLayout.LayoutParams(0, -2, 0.55f));
                 r.addView(tv("", 12, TXT, true, true), new LinearLayout.LayoutParams(0, -2, 1));
                 r.addView(tv("", 12, DIM, false, true), new LinearLayout.LayoutParams(0, -2, 1));
             }
             String[] d = row(i);
-            ((TextView) r.getChildAt(0)).setText(d[0]); ((TextView) r.getChildAt(1)).setText(d[1]); ((TextView) r.getChildAt(2)).setText(d[2]);
+            int ty = 2; try { ty = Integer.parseInt(d[3]); } catch (Exception ignored) {}
+            ((TextView) r.getChildAt(0)).setText(d[0]); ((TextView) r.getChildAt(1)).setText(SHORT[Math.max(0, Math.min(5, ty))]);
+            ((TextView) r.getChildAt(2)).setText(d[1]); ((TextView) r.getChildAt(3)).setText(d[2]);
             r.setBackgroundColor(i % 2 == 0 ? 0x0DFFFFFF : 0);
-            r.setOnClickListener(v -> { try { addEntry(Long.parseUnsignedLong(row(i)[0], 16), Native.scanType()); } catch (Exception ignored) {} });
+            r.setOnClickListener(v -> { try { String[] rw = row(i); addEntry(Long.parseUnsignedLong(rw[0], 16), Integer.parseInt(rw[3])); } catch (Exception ignored) {} });
             return r;
         }
     }

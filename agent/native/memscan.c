@@ -17,16 +17,22 @@
 #include <jni.h>
 #endif
 
-enum { T_I8, T_I16, T_I32, T_I64, T_F32, T_F64 };
+enum { T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_ALL };   // T_ALL: scan every type at once
 enum { C_EXACT, C_BIGGER, C_SMALLER, C_BETWEEN, C_UNKNOWN, C_CHANGED, C_UNCHANGED, C_INC, C_DEC, C_INCBY, C_DECBY };
 static const int SZ[] = {1, 2, 4, 8, 4, 8};
+static const uint64_t MASK[] = {0xFFull, 0xFFFFull, 0xFFFFFFFFull, ~0ull};
+// a result's type rides in bits 56..59 of its address
+#define AMASK ((1ull << 56) - 1)
+#define RA(r) ((r).addr & AMASK)
+#define RT(r) ((int)(((r).addr >> 56) & 15))
+#define PACK(a, t) ((uint64_t)(a) | ((uint64_t)(t) << 56))
 
 typedef struct { uint64_t addr, val; } Res;
 typedef struct { uint64_t lo, hi; } Reg;
 typedef struct { int64_t i; double d; } V;
 typedef struct { int cond, type; V a, b; double eps; } Q;
 
-#define CAP (3u * 1000 * 1000)
+#define CAP (4u * 1000 * 1000)
 #define BUFSZ (4u << 20)
 #define SNAP_MAX (768ull << 20)
 #define MAXREG 16384
@@ -112,7 +118,13 @@ static int parse(int t, const char *s, V *v, double *eps) {
     v->d = strtod(s, &e);
     if (e == s) return 0;
     if (eps) { int dec = 0; const char *dot = strchr(s, '.'); if (dot) for (dot++; *dot >= '0' && *dot <= '9'; dot++) dec++; *eps = 0.5 * pow(10, -dec); }
-  } else { v->i = strtoll(s, &e, 0); if (e == s) return 0; }
+  } else {
+    int hex = (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) || ((s[0] == '-' || s[0] == '+') && s[1] == '0' && (s[2] == 'x' || s[2] == 'X'));
+    if (!hex && strpbrk(s, ".eE")) return 0;                         // fractional text can't be an integer
+    v->i = strtoll(s, &e, 0); if (e == s) return 0;
+    static const long long LO[] = {-128, -32768, -2147483648LL}, HI[] = {255, 65535, 4294967295LL};
+    if (t < T_I64 && (v->i < LO[t] || v->i > HI[t])) return 0;       // doesn't fit this width
+  }
   return 1;
 }
 static void fmt(int t, const uint8_t *p, char *o, size_t n) {
@@ -135,7 +147,7 @@ static int test(const Q *q, V cur, V prev) {
   } else {
     int64_t c = cur.i, p = prev.i;
     switch (q->cond) {
-      case C_EXACT: return c == a->i; case C_BIGGER: return c > a->i; case C_SMALLER: return c < a->i;
+      case C_EXACT: return ((c ^ a->i) & MASK[q->type]) == 0; case C_BIGGER: return c > a->i; case C_SMALLER: return c < a->i;
       case C_BETWEEN: return c >= a->i && c <= b->i;
       case C_CHANGED: return c != p; case C_UNCHANGED: return c == p; case C_INC: return c > p; case C_DEC: return c < p;
       case C_INCBY: return c - p == a->i; case C_DECBY: return p - c == a->i;
@@ -153,7 +165,8 @@ static size_t list_regions(void) {
     if (sscanf(l, "%lx-%lx %7s %*s %*s %*s %399[^\n]", &lo, &hi, pr, path) < 3) continue;
     if (pr[0] != 'r' || pr[1] != 'w') continue;
     const char *p = path; while (*p == ' ') p++;
-    if (!strncmp(p, "/dev/", 5) || !strncmp(p, "[vvar", 5) || !strncmp(p, "[vsys", 5) || strstr(p, "/memfd:") || strstr(p, "dmabuf")) continue;
+    if (!strncmp(p, "[vvar", 5) || !strncmp(p, "[vsys", 5) || strstr(p, "dmabuf") || strstr(p, "/memfd:jit") || strstr(p, "/memfd:doublemapper")) continue;
+    if (!strncmp(p, "/dev/", 5) && strncmp(p, "/dev/ashmem", 11)) continue;       // gpu / driver buffers; ashmem holds the Java heap
     regs[n].lo = lo; regs[n].hi = hi; n++;
   }
   fclose(f); return n;
@@ -176,36 +189,60 @@ static void walk(uint64_t lo, uint64_t hi, Chunk cb, void *ctx) {
 }
 
 // ---------- first scan ----------
-typedef struct { Q q; int snap; } FirstCtx;
+typedef struct { Q q[6]; int use[6]; size_t cnt[6], quota[6]; int snap; } FirstCtx;
 static int first_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
-  FirstCtx *x = c; int sz = SZ[x->q.type]; V zero = {0, 0};
+  FirstCtx *x = c; V zero = {0, 0};
   if (x->snap) {                                 // unknown initial value: dump to disk
     int fd = open(snap_path, O_WRONLY | O_APPEND | O_CREAT, 0600); if (fd < 0) return 1;
     uint64_t h[2] = {base, len}; ssize_t w1 = write(fd, h, 16), w2 = write(fd, p, len); close(fd);
     if (w1 != 16 || w2 != (ssize_t)len) return 1; return 0;
   }
-  for (size_t i = 0; i + sz <= len; i += sz) {
-    V cur = load(x->q.type, p + i);
-    if (test(&x->q, cur, zero)) {
+  for (int t = 0; t < 6; t++) {
+    if (!x->use[t]) continue;
+    int sz = SZ[t];
+    for (size_t i = 0; i + sz <= len; i += sz) {
+      V cur = load(t, p + i);
+      if (!test(&x->q[t], cur, zero)) continue;
+      if (x->cnt[t] >= x->quota[t]) { atomic_store(&truncated_f, 1); x->use[t] = 0; break; }
       if (nres >= CAP) { atomic_store(&truncated_f, 1); return 1; }
-      res[nres].addr = base + i; res[nres].val = 0; memcpy(&res[nres].val, p + i, sz); nres++;
+      res[nres].addr = PACK(base + i, t); res[nres].val = 0; memcpy(&res[nres].val, p + i, sz); nres++; x->cnt[t]++;
     }
   }
   return 0;
 }
+static int cmp_res(const void *a, const void *b) {
+  const Res *x = a, *y = b; uint64_t xa = x->addr & AMASK, ya = y->addr & AMASK;
+  return xa < ya ? -1 : xa > ya ? 1 : (int)RT(*x) - (int)RT(*y);
+}
+static int needs_value(int cond) { return cond == C_EXACT || cond == C_BIGGER || cond == C_SMALLER || cond == C_BETWEEN || cond == C_INCBY || cond == C_DECBY; }
+// which types can this query run on? (a type is out if the text doesn't fit it, e.g. "1.5" for Byte)
+static int prep(int type, int cond, const char *a, const char *b, Q *q, int *use) {
+  int any = 0;
+  for (int t = 0; t < 6; t++) {
+    use[t] = 0; if (type != T_ALL && t != type) continue;
+    q[t] = (Q){.cond = cond, .type = t, .eps = 0.5};
+    int ok = !needs_value(cond) || parse(t, a, &q[t].a, &q[t].eps);
+    if (ok && cond == C_BETWEEN) ok = parse(t, b, &q[t].b, 0);
+    if (ok) { use[t] = 1; any = 1; }
+  }
+  return any;
+}
 
 int ms_first(int type, int cond, const char *a, const char *b) {
   if (!inited || atomic_exchange(&busy, 1)) return -3;
-  Q q = {.cond = cond, .type = type, .eps = 0.5};
-  int ok = cond == C_UNKNOWN || parse(type, a, &q.a, &q.eps);
-  if (ok && cond == C_BETWEEN) ok = parse(type, b, &q.b, 0);
-  if (!ok) { atomic_store(&busy, 0); return -4; }
+  static FirstCtx x; memset(&x, 0, sizeof x);
+  if (type == T_ALL && cond == C_UNKNOWN) { atomic_store(&busy, 0); return -8; }
+  if (cond == C_UNKNOWN) { x.use[type] = 1; x.q[type] = (Q){.cond = cond, .type = type, .eps = 0.5}; }
+  else if (!prep(type, cond, a, b, x.q, x.use)) { atomic_store(&busy, 0); return -4; }
+  static const size_t QUOTA[] = {500000, 700000, 1500000, 1000000, 1500000, 1000000};
+  for (int t = 0; t < 6; t++) x.quota[t] = type == T_ALL ? QUOTA[t] : CAP;
+  x.snap = cond == C_UNKNOWN;
   nres = 0; mode = 0; rtype = type; atomic_store(&truncated_f, 0); atomic_store(&cancel_f, 0); unlink(snap_path);
   size_t nr = list_regions(); uint64_t tot = 0; for (size_t i = 0; i < nr; i++) tot += regs[i].hi - regs[i].lo;
-  if (cond == C_UNKNOWN && tot > SNAP_MAX) { atomic_store(&busy, 0); return -2; }
+  if (x.snap && tot > SNAP_MAX) { atomic_store(&busy, 0); return -2; }
   atomic_store(&prog_done, 0); atomic_store(&prog_total, tot ? tot : 1);
-  FirstCtx x = {q, cond == C_UNKNOWN};
   for (size_t i = 0; i < nr && !atomic_load(&cancel_f); i++) walk(regs[i].lo, regs[i].hi, first_chunk, &x);
+  if (type == T_ALL && nres > 1) qsort(res, nres, sizeof(Res), cmp_res);      // keep address order for next scans
   mode = x.snap ? 2 : 1; nbak = 0;
   int r = atomic_load(&cancel_f) ? -5 : (x.snap ? 0 : (int)nres);
   atomic_store(&busy, 0); return r;
@@ -214,28 +251,28 @@ int ms_first(int type, int cond, const char *a, const char *b) {
 // ---------- next scan ----------
 int ms_next(int cond, const char *a, const char *b) {
   if (!inited || mode == 0 || atomic_exchange(&busy, 1)) return -3;
-  int type = rtype; Q q = {.cond = cond, .type = type, .eps = 0.5};
-  int ok = !(cond == C_EXACT || cond == C_BIGGER || cond == C_SMALLER || cond == C_BETWEEN || cond == C_INCBY || cond == C_DECBY) || parse(type, a, &q.a, &q.eps);
-  if (ok && cond == C_BETWEEN) ok = parse(type, b, &q.b, 0);
-  if (!ok) { atomic_store(&busy, 0); return -4; }
-  atomic_store(&cancel_f, 0); int sz = SZ[type];
+  static Q q[6]; int use[6];
+  if (!prep(rtype, cond, a, b, q, use)) { atomic_store(&busy, 0); return -4; }
+  atomic_store(&cancel_f, 0);
   if (mode == 1) {
     memcpy(bak, res, nres * sizeof(Res)); nbak = nres;                        // undo buffer
     atomic_store(&prog_done, 0); atomic_store(&prog_total, nres ? nres : 1);
     uint64_t wlo = 0, whi = 0; size_t w = 0;
     for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
-      uint64_t ad = res[i].addr;
+      int t = RT(res[i]); uint64_t ad = RA(res[i]); int sz = SZ[t];
+      if (!use[t]) continue;
       if (!(ad >= wlo && ad + sz <= whi)) {
         wlo = ad & ~4095ull; ssize_t g = rd(wlo, buf, BUFSZ);
         if (g < (ssize_t)(ad - wlo + sz)) { g = rd(wlo, buf, 4096); if (g < (ssize_t)(ad - wlo + sz)) { whi = 0; wlo = 0; continue; } }
         whi = wlo + g;
       }
-      V cur = load(type, buf + (ad - wlo)), prev = load(type, (const uint8_t *)&res[i].val);
-      if (test(&q, cur, prev)) { res[w].addr = ad; res[w].val = 0; memcpy(&res[w].val, buf + (ad - wlo), sz); w++; }
+      V cur = load(t, buf + (ad - wlo)), prev = load(t, (const uint8_t *)&res[i].val);
+      if (test(&q[t], cur, prev)) { res[w].addr = PACK(ad, t); res[w].val = 0; memcpy(&res[w].val, buf + (ad - wlo), sz); w++; }
       if ((i & 0xFFFF) == 0) atomic_store(&prog_done, i);
     }
     nres = w;
   } else {                                                                     // compare against the disk snapshot
+    int type = rtype, sz = SZ[type];
     int fd = open(snap_path, O_RDONLY); if (fd < 0) { atomic_store(&busy, 0); return -6; }
     off_t size = lseek(fd, 0, SEEK_END); lseek(fd, 0, SEEK_SET);
     atomic_store(&prog_done, 0); atomic_store(&prog_total, size > 0 ? size : 1); nres = 0; atomic_store(&truncated_f, 0);
@@ -247,9 +284,9 @@ int ms_next(int cond, const char *a, const char *b) {
         ssize_t g = rd(h[0] + off, buf, n);
         if (g == (ssize_t)n) for (size_t i = 0; i + sz <= n; i += sz) {
           V cur = load(type, buf + i), prev = load(type, buf2 + i);
-          if (test(&q, cur, prev)) {
+          if (test(&q[type], cur, prev)) {
             if (nres >= CAP) { atomic_store(&truncated_f, 1); goto done; }
-            res[nres].addr = h[0] + off + i; res[nres].val = 0; memcpy(&res[nres].val, buf + i, sz); nres++;
+            res[nres].addr = PACK(h[0] + off + i, type); res[nres].val = 0; memcpy(&res[nres].val, buf + i, sz); nres++;
           }
         }
         atomic_fetch_add(&prog_done, n);
@@ -285,8 +322,8 @@ long ms_rows(long from, long cnt, char *out, size_t outsz) {
   if (atomic_load(&busy) || mode != 1) return 0;
   size_t used = 0; long rows = 0;
   for (long i = from; i < from + cnt && (size_t)i < nres; i++) {
-    char cur[48], prev[48]; ms_read(res[i].addr, rtype, cur, sizeof cur); fmt(rtype, (const uint8_t *)&res[i].val, prev, sizeof prev);
-    int w = snprintf(out + used, outsz - used, "%llx\t%s\t%s\n", (unsigned long long)res[i].addr, cur, prev);
+    int t = RT(res[i]); char cur[48], prev[48]; ms_read(RA(res[i]), t, cur, sizeof cur); fmt(t, (const uint8_t *)&res[i].val, prev, sizeof prev);
+    int w = snprintf(out + used, outsz - used, "%llx\t%s\t%s\t%d\n", (unsigned long long)RA(res[i]), cur, prev, t);
     if (w < 0 || used + w >= outsz) break; used += w; rows++;
   }
   return rows;
