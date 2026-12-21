@@ -1,7 +1,7 @@
 {
-  "versionCode": 9,
-  "versionName": "1.9",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.9/SpeedPatcher-9.apk",
-  "sha256": "32d7f922b0b9d036e327bba28b1e11fe69d34e3f49ab1cc8a41de3e90ca6921e",
-  "notes": "Money finder: search survives closing the window (resume dialog), quick narrowing (went up/down/same/changed) for BigDouble, wrong answers no longer wipe the list"
+  "versionCode": 10,
+  "versionName": "1.10",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.10/SpeedPatcher-10.apk",
+  "sha256": "76a46636bcc4cd3d82cd11c1510bb2c5885f2f909a70be02740dd057aab1cb5b",
+  "notes": "Money finder: SET ALL candidates and TEST HALF bisect for values that exist in many copies"
 }
