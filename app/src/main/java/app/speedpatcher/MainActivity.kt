@@ -205,6 +205,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            a.profile?.let { Note("Custom patch for $it: the in-game MONEY FINDER is set up for this game.", Accent) }
             if (a.engine == "Java") Note("Pure Java game: after install, switch on \"Java time\" in the in-game panel.", Warn)
             Spacer(Modifier.height(20.dp))
 

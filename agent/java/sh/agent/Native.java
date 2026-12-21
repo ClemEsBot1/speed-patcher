@@ -9,6 +9,11 @@ public final class Native {
     // ---- memory scanner / editor (all calls except the two scan* ones are cheap; run those off the UI thread) ----
     public static native int memInit(String cacheDir);   // 0 ok; safe to call again
     public static native String memError();             // why memInit failed
+    // BigDouble money (mantissa double followed by exponent integer). Second range is used when the shown amount straddles a power of ten.
+    public static native int scanBig(double lo1, double hi1, long exp1, double lo2, double hi2, long exp2, boolean two);
+    public static native int nextBig(double lo1, double hi1, long exp1, double lo2, double hi2, long exp2, boolean two);
+    public static native int writeBig(long addr, double mantissa, long exponent);
+    public static native String readBig(long addr);   // "mantissa\texponent"
     public static native int scanFirst(int type, int cond, String a, String b);   // >=0 hits, 0 for snapshot; <0 error
     public static native int scanNext(int cond, String a, String b);
     public static native void scanCancel();

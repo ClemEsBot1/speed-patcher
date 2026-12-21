@@ -9,7 +9,7 @@
 #include <unistd.h>
 int ms_init(const char*); int ms_first(int,int,const char*,const char*); int ms_next(int,const char*,const char*);
 long ms_count(void); long ms_rows(long,long,char*,size_t); int ms_write(uint64_t,int,const char*); int ms_freeze(uint64_t,int,const char*,int);
-int ms_undo(void); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
+int ms_undo(void); int ms_big_first(double,double,long long,double,double,long long,int); int ms_big_next(double,double,long long,double,double,long long,int); int ms_big_write(uint64_t,double,long long); int ms_big_read(uint64_t,char*,size_t); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
 static int has(uint64_t a){ static char o[1<<16]; long n=ms_rows(0,ms_count()>5000?5000:ms_count(),o,sizeof o); char k[32]; snprintf(k,sizeof k,"\n%llx\t",(unsigned long long)a); char*h=malloc(strlen(o)+2); h[0]='\n'; strcpy(h+1,o); int r=strstr(h,k)!=0; free(h); (void)n; return r; }
 void ms_force_pvm(int);
 int main(int argc,char**argv){
@@ -42,4 +42,13 @@ int main(int argc,char**argv){
     ((float*)(m+4))[0]=250.5f; m[0]=7; r=ms_next(5,0,0); printf("changed (all types): %d\n", r);
     snprintf(k[2],64,"%llx\t250.5\t250.5\t4\n",(unsigned long long)(uintptr_t)(m+4)); ms_rows(0,r>20000?20000:r,o,sizeof o); assert(strstr(o,k[2]));
     assert(ms_first(6,0,"1.5",0)>=0); assert(ms_first(6,4,0,0)==-8); }
+  // BigDouble: 12.45K = mantissa 1.245, exponent 4 (stored as double + long)
+  { struct { double m; long long e; } *bd=(void*)(arr+6000); bd->m=1.2452; bd->e=4; ms_reset();
+    r=ms_first(5,3,"0",0); (void)r; ms_reset();
+    r=ms_big_first(1.2445,1.2460,4,0,0,0,0); printf("bigdouble first: %d\n", r); assert(r>=1 && has((uint64_t)bd));
+    bd->m=1.3011; r=ms_big_next(1.3005,1.3015,4,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    bd->m=1.3011; bd->e=4; assert(ms_big_write((uint64_t)bd, 9.99, 30)==0 && bd->m==9.99 && bd->e==30);
+    char o2[96]; ms_big_read((uint64_t)bd,o2,sizeof o2); printf("read back: %s\n", o2);
+    struct { double m; int e; int pad; } *b32=(void*)(arr+6100); b32->m=5.5; b32->e=7; b32->pad=0; ms_reset();
+    r=ms_big_first(5.4,5.6,7,0,0,0,0); assert(has((uint64_t)b32)); }
   puts("PASS"); return 0; }

@@ -313,6 +313,59 @@ int ms_next(int cond, const char *a, const char *b) {
   atomic_store(&busy, 0); return r;
 }
 
+
+// ---------- BigDouble money (mantissa double, then exponent integer) ----------
+typedef struct { double lo[2], hi[2]; long long e[2]; int n; } BQ;
+static int big_match(const BQ *q, const uint8_t *p) {
+  double m; memcpy(&m, p, 8); if (!(m > 0)) return 0;            // also rejects NaN
+  int64_t e64; int32_t e32; memcpy(&e64, p + 8, 8); memcpy(&e32, p + 8, 4);
+  for (int k = 0; k < q->n; k++)
+    if (m >= q->lo[k] && m <= q->hi[k] && (e64 == q->e[k] || (int64_t)e32 == q->e[k])) return 1;
+  return 0;
+}
+static int big_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
+  const BQ *q = c;
+  for (size_t i = 0; i + 16 <= len; i += 8) {
+    if (!big_match(q, p + i)) continue;
+    if (nres >= cap || ((nres & 0x3FFFFF) == 0x3FFFFF && low_mem())) { atomic_store(&truncated_f, 1); return 1; }
+    res[nres].addr = PACK(base + i, T_F64); memcpy(&res[nres].val, p + i, 8); nres++;
+  }
+  return 0;
+}
+static void mkbq(BQ *q, double l1, double h1, long long e1, double l2, double h2, long long e2, int two) {
+  q->n = two ? 2 : 1; q->lo[0] = l1; q->hi[0] = h1; q->e[0] = e1; q->lo[1] = l2; q->hi[1] = h2; q->e[1] = e2;
+}
+int ms_big_first(double l1, double h1, long long e1, double l2, double h2, long long e2, int two) {
+  if (!inited || atomic_exchange(&busy, 1)) return -3;
+  static BQ q; mkbq(&q, l1, h1, e1, l2, h2, e2, two);
+  nres = 0; mode = 0; rtype = T_F64; atomic_store(&truncated_f, 0); atomic_store(&cancel_f, 0); unlink(snap_path);
+  size_t nr = list_regions(); uint64_t tot = 0; for (size_t i = 0; i < nr; i++) tot += regs[i].hi - regs[i].lo;
+  atomic_store(&prog_done, 0); atomic_store(&prog_total, tot ? tot : 1);
+  for (size_t i = 0; i < nr && !atomic_load(&cancel_f); i++) walk(regs[i].lo, regs[i].hi, big_chunk, &q);
+  mode = 1; nbak = 0;
+  int r = atomic_load(&cancel_f) ? -5 : (nres > 2147483647u ? 2147483647 : (int)nres);
+  atomic_store(&busy, 0); return r;
+}
+int ms_big_next(double l1, double h1, long long e1, double l2, double h2, long long e2, int two) {
+  if (!inited || mode != 1 || atomic_exchange(&busy, 1)) return -3;
+  BQ q; mkbq(&q, l1, h1, e1, l2, h2, e2, two); atomic_store(&cancel_f, 0);
+  size_t w = 0; uint8_t b[16];
+  for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
+    uint64_t ad = RA(res[i]);
+    if (rd(ad, b, 16) == 16 && big_match(&q, b)) { res[w].addr = PACK(ad, T_F64); memcpy(&res[w].val, b, 8); w++; }
+  }
+  nres = w; nbak = 0;
+  int r = atomic_load(&cancel_f) ? -5 : (int)nres; atomic_store(&busy, 0); return r;
+}
+int ms_big_write(uint64_t a, double m, long long e) {
+  uint8_t b[16]; memcpy(b, &m, 8); memcpy(b + 8, &e, 8);
+  return wr(a, b, 16) == 16 ? 0 : -1;
+}
+int ms_big_read(uint64_t a, char *out, size_t n) {
+  uint8_t b[16]; if (rd(a, b, 16) != 16) { snprintf(out, n, "??"); return -1; }
+  double m; int64_t e; memcpy(&m, b, 8); memcpy(&e, b + 8, 8); snprintf(out, n, "%.10g\t%lld", m, (long long)e); return 0;
+}
+
 void ms_cancel(void) { atomic_store(&cancel_f, 1); }
 double ms_progress(void) { uint64_t t = atomic_load(&prog_total); return t ? (double)atomic_load(&prog_done) / t : 0; }
 long ms_count(void) { return mode == 1 ? (long)nres : mode == 2 ? -2 : 0; }
@@ -381,6 +434,10 @@ static const char *S(JNIEnv *e, jstring s) { return s ? (*e)->GetStringUTFChars(
 static void R(JNIEnv *e, jstring s, const char *c) { if (s && c) (*e)->ReleaseStringUTFChars(e, s, c); }
 jint J(memInit)(JNIEnv *e, jclass c, jstring d) { const char *s = S(e, d); int r = ms_init(s); R(e, d, s); return r; }
 jstring J(memError)(JNIEnv *e, jclass c) { char o[64]; snprintf(o, sizeof o, "step %d, errno %d", ms_init_step(), ms_init_errno()); return (*e)->NewStringUTF(e, o); }
+jint J(scanBig)(JNIEnv *e, jclass c, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_first(l1, h1, e1, l2, h2, e2, two); }
+jint J(nextBig)(JNIEnv *e, jclass c, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_next(l1, h1, e1, l2, h2, e2, two); }
+jint J(writeBig)(JNIEnv *e, jclass c, jlong a, jdouble m, jlong ex) { return ms_big_write((uint64_t)a, m, ex); }
+jstring J(readBig)(JNIEnv *e, jclass c, jlong a) { char o[96]; ms_big_read((uint64_t)a, o, sizeof o); return (*e)->NewStringUTF(e, o); }
 jint J(scanFirst)(JNIEnv *e, jclass c, jint t, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_first(t, k, x, y); R(e, a, x); R(e, b, y); return r; }
 jint J(scanNext)(JNIEnv *e, jclass c, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_next(k, x, y); R(e, a, x); R(e, b, y); return r; }
 void J(scanCancel)(JNIEnv *e, jclass c) { ms_cancel(); }

@@ -267,10 +267,16 @@ final class Overlay implements Application.ActivityLifecycleCallbacks {
         }
         paintSkip(ss);
         card.addView(sk);
+        TextView money = text(c, "MONEY FINDER  ▸", 12, 0xFF11120A, true);
+        money.setGravity(Gravity.CENTER); money.setPadding(0, dp(11), 0, dp(11));
+        money.setBackground(shape(ACCENT, 12, 0));
+        LinearLayout.LayoutParams moneyP = new LinearLayout.LayoutParams(-1, -2); moneyP.topMargin = dp(14);
+        money.setOnClickListener(v -> new MoneyWizard((Activity) c).start());
+        card.addView(money, moneyP);
         TextView mem = text(c, "MEMORY EDITOR  ▸", 12, ACCENT, true);
         mem.setGravity(Gravity.CENTER); mem.setPadding(0, dp(11), 0, dp(11));
         mem.setBackground(shape(0x1AB6FF3B, 12, 0x66B6FF3B));
-        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-1, -2); mp.topMargin = dp(14);
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-1, -2); mp.topMargin = dp(8);
         mem.setOnClickListener(v -> openMemory((Activity) c));
         card.addView(mem, mp);
         card.addView(toggle(c, "Turbo", "Faster sleeps, vsync off. Raises real speed.", turbo, on -> { turbo = on; apply(); }));

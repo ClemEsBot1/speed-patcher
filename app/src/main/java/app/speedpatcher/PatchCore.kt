@@ -53,7 +53,7 @@ object PatchCore {
     }
 
     /** Inject agent dex + native lib + provider into the base apk. Result is unsigned. */
-    fun patchBase(src: File, dst: File, pkg: String, abis: Set<String>, agent: Agent, newPkg: String? = null) {
+    fun patchBase(src: File, dst: File, pkg: String, abis: Set<String>, agent: Agent, newPkg: String? = null, profile: ByteArray? = null) {
         val m = ApkModule.loadApkFile(src)
         try {
             m.setApkSignatureBlock(null)
@@ -69,6 +69,9 @@ object PatchCore {
             val targets = (if (abis.isEmpty()) SHIPPED_ABIS else abis.filter { it in SHIPPED_ABIS })
             check(targets.isNotEmpty()) { "Unsupported CPU: ${abis.joinToString()}" }
             for (abi in targets) m.add(ByteInputSource(agent.libs.getValue(abi), "lib/$abi/libspeedhack.so"))
+
+            m.removeInputSource("assets/sh_profile.json")                       // per-game settings for the in-game money finder
+            if (profile != null) m.add(ByteInputSource(profile, "assets/sh_profile.json"))
 
             val n = m.listDexFiles().size
             m.add(ByteInputSource(agent.dex, if (n == 0) "classes.dex" else "classes${n + 1}.dex"))

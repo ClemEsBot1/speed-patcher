@@ -1,0 +1,7 @@
+{
+  "name": "Idle Miner Tycoon",
+  "packages": ["com.fluffyfairygames.idleminertycoon"],
+  "hint": "Cash is a BigDouble (mantissa + exponent). Type the cash shown at the top of the mine, e.g. 12.45K or 3.4aa.",
+  "warning": "This game syncs progress to a server and ships anti-cheat (CodeStage ACTk: speed-hack, injection and code-hash checks). Use a throwaway save, offline if you can.",
+  "money": { "format": "bigdouble", "suffixes": "alpha" }
+}

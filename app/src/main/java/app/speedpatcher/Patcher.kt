@@ -12,11 +12,15 @@ import android.graphics.Bitmap
 import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import org.json.JSONObject
 import java.io.File
+
+/** Bundled per-game settings (json files in assets/profiles), matched by package name. */
+class Profile(val name: String, val json: ByteArray)
 
 data class AppItem(
     val pkg: String, val label: String, val icon: ImageBitmap,
-    val engine: String, val abis: List<String>, val splits: Int, val sizeMb: Long, val patched: Boolean,
+    val engine: String, val abis: List<String>, val splits: Int, val sizeMb: Long, val patched: Boolean, val profile: String? = null,
 )
 
 object Patcher {
@@ -39,9 +43,21 @@ object Patcher {
                     ai.loadIcon(pm).toBitmap(96, 96, Bitmap.Config.ARGB_8888).asImageBitmap(),
                     PatchCore.engineOf(libs.filter { it != PatchCore.AGENT_LIB }) ?: "Native",
                     runCatching { PatchCore.abisOf(files).toList() }.getOrDefault(emptyList()),
-                    files.size - 1, files.sumOf { it.length() } shr 20, PatchCore.AGENT_LIB in libs,
+                    files.size - 1, files.sumOf { it.length() } shr 20, PatchCore.AGENT_LIB in libs, profileFor(ctx, ai.packageName)?.name,
                 )
             }.sortedBy { it.label.lowercase() }
+    }
+
+    /** copies ("pkg.sh") use the profile of the original package */
+    fun profileFor(ctx: Context, pkg: String): Profile? {
+        val base = pkg.removeSuffix(".sh")
+        for (f in ctx.assets.list("profiles").orEmpty()) {
+            val bytes = ctx.assets.open("profiles/$f").readBytes()
+            val j = runCatching { JSONObject(String(bytes)) }.getOrNull() ?: continue
+            val pk = j.optJSONArray("packages") ?: continue
+            if ((0 until pk.length()).any { pk.getString(it) == base || pk.getString(it) == pkg }) return Profile(j.optString("name", f), bytes)
+        }
+        return null
     }
 
     private fun agent(ctx: Context): PatchCore.Agent {
@@ -64,7 +80,7 @@ object Patcher {
 
         step("Injecting speed engine", 0.1f)
         val patched = File(work, "base.unsigned.apk")
-        PatchCore.patchBase(src[0], patched, pkg, PatchCore.abisOf(src), agent(ctx), if (copy) targetPkg(pkg, true) else null)
+        PatchCore.patchBase(src[0], patched, pkg, PatchCore.abisOf(src), agent(ctx), if (copy) targetPkg(pkg, true) else null, profileFor(ctx, pkg)?.json)
         step("Signing base", 0.5f)
         File(work, "base.apk").also { PatchCore.sign(patched, it, key, ai.minSdkVersion); out += it }
         patched.delete()

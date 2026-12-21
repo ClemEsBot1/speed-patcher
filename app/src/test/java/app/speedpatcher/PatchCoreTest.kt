@@ -16,7 +16,8 @@ class PatchCoreTest {
         val key = PatchCore.loadKey(File(assets, "sign.pk8").inputStream(), File(assets, "sign.der").inputStream())
         val src = File(inp); File(out).mkdirs()
         val un = File(out, "unsigned.apk"); val signed = File(out, "signed.apk")
-        PatchCore.patchBase(src, un, "app.speedpatcher", PatchCore.abisOf(listOf(src)), agent)
+        val prof = File(assets, "profiles/idle_miner_tycoon.json").readBytes()
+        PatchCore.patchBase(src, un, "app.speedpatcher", PatchCore.abisOf(listOf(src)), agent, null, prof)
         PatchCore.sign(un, signed, key, 24)
         // 2) re-patch the already-patched apk: must stay a single agent (in-place update)
         val un2 = File(out, "unsigned2.apk"); val signed2 = File(out, "signed2.apk")
@@ -34,6 +35,7 @@ class PatchCoreTest {
         ZipFile(signed).use { z ->
             val names = z.entries().asSequence().map { it.name }.toList()
             check(names.any { it.endsWith("libspeedhack.so") }) { names.toString() }
+            check(names.count { it == "assets/sh_profile.json" } == 1) { "profile missing" }
             check(names.count { it.matches(Regex("classes\\d*\\.dex")) } >= 2) { names.toString() }
         }
     }
