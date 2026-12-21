@@ -1,7 +1,7 @@
 {
-  "versionCode": 3,
-  "versionName": "1.3",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.3/SpeedPatcher-3.apk",
-  "sha256": "ebfcc58222695b1b57ab6dd21c4e5b9f7b0caed4864d2bd45950d1750dab47dd",
-  "notes": "Speed Patcher: patcher app, agent, auto-update, release workflow"
+  "versionCode": 4,
+  "versionName": "1.4",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.4/SpeedPatcher-4.apk",
+  "sha256": "12f64532e4fbff45965aa12f976331a9f94f9788de24aab12044af4b6a6761e5",
+  "notes": "Add Cheat Engine style memory scanner/editor to the in-game panel"
 }
