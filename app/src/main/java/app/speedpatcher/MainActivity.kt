@@ -210,11 +210,15 @@ class MainActivity : ComponentActivity() {
             Spacer(Modifier.height(20.dp))
 
             val patched = job.files != null
-            val update = a.patched                       // already ours: same key, installs straight over
+            val stale = a.patched && a.stale             // patched by an older app version: different signing key
+            val update = a.patched && !stale && !job.sigMismatch   // same key: installs straight over
             val copyMode = !update && job.copy
-            val needUninstall = !update && !copyMode
+            val needUninstall = job.sigMismatch || (!update && !copyMode)
+            val oldCopy = a.patched || job.sigMismatch   // what step 2 removes
             if (!update) ModeSwitch(job.copy, enabled = !job.busy && !patched) { vm.setCopy(it) }
             if (update) Note("Already patched. Updating installs straight over it: no uninstall, data kept.", Accent)
+            if (stale && !job.sigMismatch) Note("This game was patched by an older version of the app (different signing key). Re-patching needs a one-time uninstall of the old patched copy. After that, updates install straight over it.", Warn)
+            if (job.sigMismatch) Note("The installed copy is signed with a different key, so Android refused the update. Uninstall it, then tap Install again. The new patched copy is already built.", Warn)
             if (copyMode) Note("Installs as a separate app (${a.pkg}.sh). Your original and its data stay untouched. The copy starts fresh: log in again. Games that need OBB files or Google sign-in may not work.", Warn)
             Spacer(Modifier.height(16.dp))
 
@@ -224,9 +228,9 @@ class MainActivity : ComponentActivity() {
                 label = if (job.busy) "Working…" else if (update) "Update" else "Patch", onClick = { vm.patch() })
             if (needUninstall) {
                 Spacer(Modifier.height(10.dp))
-                Step(n++, "Remove original", if (job.originalInstalled) "Android blocks a different signature. Needed once; later updates install over." else "Original removed",
+                Step(n++, if (oldCopy) "Remove old patched copy" else "Remove original", if (job.originalInstalled) "Android blocks a different signature. Needed once; later updates install over. Local game data is removed." else "Removed",
                     done = patched && !job.originalInstalled, active = patched && job.originalInstalled, label = "Uninstall",
-                    onClick = { uninstall.launch(Patcher.uninstallIntent(a.pkg)) })
+                    onClick = { uninstall.launch(Patcher.uninstallIntent(Patcher.targetPkg(a.pkg, copyMode))) })
             }
             Spacer(Modifier.height(10.dp))
             val canInstall = patched && (!needUninstall || !job.originalInstalled)

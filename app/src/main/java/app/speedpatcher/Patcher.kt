@@ -20,12 +20,24 @@ class Profile(val name: String, val json: ByteArray)
 
 data class AppItem(
     val pkg: String, val label: String, val icon: ImageBitmap,
-    val engine: String, val abis: List<String>, val splits: Int, val sizeMb: Long, val patched: Boolean, val profile: String? = null,
+    val engine: String, val abis: List<String>, val splits: Int, val sizeMb: Long, val patched: Boolean, val profile: String? = null, val stale: Boolean = false,
 )
 
 object Patcher {
     fun apkFiles(ai: ApplicationInfo): List<File> =
         (listOf(ai.sourceDir) + (ai.splitSourceDirs?.toList() ?: emptyList())).map(::File)
+
+    /** A game we patched earlier with a different key (older app version) can't be updated in place. */
+    @Suppress("DEPRECATION")
+    fun signedByUs(ctx: Context, pkg: String): Boolean = runCatching {
+        fun sha(b: ByteArray) = java.security.MessageDigest.getInstance("SHA-256").digest(b).toList()
+        val ours = sha(ctx.assets.open("sign.der").readBytes())
+        val pm = ctx.packageManager
+        val sigs = if (android.os.Build.VERSION.SDK_INT >= 28)
+            pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners
+        else pm.getPackageInfo(pkg, PackageManager.GET_SIGNATURES).signatures
+        sigs?.any { sha(it.toByteArray()) == ours } ?: true
+    }.getOrDefault(true)
 
     fun isInstalled(ctx: Context, pkg: String) =
         runCatching { ctx.packageManager.getApplicationInfo(pkg, 0); true }.getOrDefault(false)
@@ -44,6 +56,7 @@ object Patcher {
                     PatchCore.engineOf(libs.filter { it != PatchCore.AGENT_LIB }) ?: "Native",
                     runCatching { PatchCore.abisOf(files).toList() }.getOrDefault(emptyList()),
                     files.size - 1, files.sumOf { it.length() } shr 20, PatchCore.AGENT_LIB in libs, profileFor(ctx, ai.packageName)?.name,
+                    stale = PatchCore.AGENT_LIB in libs && !signedByUs(ctx, ai.packageName),
                 )
             }.sortedBy { it.label.lowercase() }
     }

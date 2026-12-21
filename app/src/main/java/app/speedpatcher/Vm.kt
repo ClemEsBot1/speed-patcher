@@ -15,6 +15,7 @@ data class Job(
     val stepText: String = "",
     val busy: Boolean = false,
     val originalInstalled: Boolean = true,
+    val sigMismatch: Boolean = false,        // install failed because the installed copy is signed with another key
     val copy: Boolean = false,
     val installed: Boolean = false,
     val error: String? = null,
@@ -48,7 +49,20 @@ class Vm(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    init { reload(); checkUpdate(false) }
+    init {
+        reload(); checkUpdate(false)
+        viewModelScope.launch {                       // one collector for all install results
+            InstallReceiver.status.collect { st ->
+                val a = selected.value ?: return@collect
+                if (st == "ok") job.value = job.value.copy(installed = true, originalInstalled = false, error = null)
+                else if (st != null) {
+                    val clash = st.contains("INCOMPATIBLE") || st.contains("signatures do not match")
+                    job.value = job.value.copy(error = st, sigMismatch = clash,
+                        originalInstalled = Patcher.isInstalled(getApplication(), Patcher.targetPkg(a.pkg, job.value.copy)))
+                }
+            }
+        }
+    }
 
     fun reload() = viewModelScope.launch {
         apps.value = withContext(Dispatchers.IO) { Patcher.loadApps(getApplication()) }
@@ -60,7 +74,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
 
     fun refreshInstalled() {
         val a = selected.value ?: return
-        job.value = job.value.copy(originalInstalled = Patcher.isInstalled(getApplication(), a.pkg))
+        job.value = job.value.copy(originalInstalled = Patcher.isInstalled(getApplication(), Patcher.targetPkg(a.pkg, job.value.copy)))
     }
 
     fun patch() {
@@ -80,13 +94,10 @@ class Vm(app: Application) : AndroidViewModel(app) {
         val a = selected.value ?: return
         val f = job.value.files ?: return
         InstallReceiver.status.value = null
+        job.value = job.value.copy(error = null, sigMismatch = false)
         viewModelScope.launch {
             runCatching { withContext(Dispatchers.IO) { Patcher.install(getApplication(), Patcher.targetPkg(a.pkg, job.value.copy), f) } }
                 .onFailure { job.value = job.value.copy(error = it.message) }
-            InstallReceiver.status.collect { s ->
-                if (s == "ok") job.value = job.value.copy(installed = true, originalInstalled = false)
-                else if (s != null) job.value = job.value.copy(error = s)
-            }
         }
     }
 }
