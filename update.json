@@ -1,7 +1,7 @@
 {
-  "versionCode": 10,
-  "versionName": "1.10",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.10/SpeedPatcher-10.apk",
-  "sha256": "76a46636bcc4cd3d82cd11c1510bb2c5885f2f909a70be02740dd057aab1cb5b",
-  "notes": "Money finder: SET ALL candidates and TEST HALF bisect for values that exist in many copies"
+  "versionCode": 11,
+  "versionName": "1.11",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.11/SpeedPatcher-11.apk",
+  "sha256": "3a75a1f6d5b532019f873deda8f8df2d0da4040bafd9626574f2b9536d8190fb",
+  "notes": "Re-patch flow: detect games patched with another key, offer one-time uninstall of the old patched copy; recover from INSTALL_FAILED_UPDATE_INCOMPATIBLE without re-patching"
 }
