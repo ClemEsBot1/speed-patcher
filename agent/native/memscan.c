@@ -9,7 +9,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <jni.h>
@@ -36,20 +38,49 @@ static char snap_path[600];
 static _Atomic int cancel_f, busy, truncated_f; static _Atomic uint64_t prog_done, prog_total;
 static Reg regs[MAXREG];
 
-static int inited;
-int ms_init(const char *dir) {
-  if (inited) return 0;
-  size_t total = 2ull * CAP * sizeof(Res) + 2ull * BUFSZ;
-  uint8_t *m = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  if (m == MAP_FAILED) return -1;
-  res = (Res *)m; bak = res + CAP; buf = (uint8_t *)(bak + CAP); buf2 = buf + BUFSZ;
-  own_lo = (uintptr_t)m; own_hi = own_lo + total;
-  memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC); if (memfd < 0) return -2;
-  snprintf(snap_path, sizeof snap_path, "%s/sh_snapshot.bin", dir ? dir : "/data/local/tmp");
-  return inited = 1, 0;
+static int inited, via_pvm, init_errno, init_step;   // via_pvm: use process_vm_readv/writev instead of /proc/self/mem
+
+static ssize_t pvm(int w, uint64_t a, void *d, size_t n) {
+  struct iovec l = {d, n}, r = {(void *)(uintptr_t)a, n};
+  return w ? process_vm_writev(getpid(), &l, 1, &r, 1, 0) : process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+}
+static ssize_t rd(uint64_t a, void *d, size_t n) { return via_pvm ? pvm(0, a, d, n) : pread64(memfd, d, n, (off64_t)a); }
+static ssize_t wr(uint64_t a, const void *d, size_t n) {
+  ssize_t r = via_pvm || memfd < 0 ? -1 : pwrite64(memfd, d, n, (off64_t)a);
+  if (r == (ssize_t)n) return r;
+  if ((r = pvm(1, a, (void *)d, n)) == (ssize_t)n) return r;
+  uintptr_t pg = (uintptr_t)a & ~(uintptr_t)4095;                 // last resort: our own memory, plain store
+  if (mprotect((void *)pg, (a + n - pg + 4095) & ~4095ull, PROT_READ | PROT_WRITE) != 0) return -1;
+  memcpy((void *)(uintptr_t)a, d, n); return (ssize_t)n;
 }
 
-static ssize_t rd(uint64_t a, void *d, size_t n) { return pread64(memfd, d, n, (off64_t)a); }
+int ms_init(const char *dir) {
+  if (dir) snprintf(snap_path, sizeof snap_path, "%s/sh_snapshot.bin", dir);
+  else if (!snap_path[0]) snprintf(snap_path, sizeof snap_path, "/data/local/tmp/sh_snapshot.bin");
+  if (inited) return 0;
+  init_step = 1;
+  if (!res) {
+    size_t total = 2ull * CAP * sizeof(Res) + 2ull * BUFSZ;
+    uint8_t *m = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) { init_errno = errno; return -1; }
+    res = (Res *)m; bak = res + CAP; buf = (uint8_t *)(bak + CAP); buf2 = buf + BUFSZ;
+    own_lo = (uintptr_t)m; own_hi = own_lo + total;
+  }
+  init_step = 2;
+  volatile int probe = 0x5afe; int got = 0;
+  memfd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+  if (memfd < 0) memfd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+  if (memfd >= 0 && pread64(memfd, &got, 4, (off64_t)(uintptr_t)&probe) == 4 && got == 0x5afe) via_pvm = 0;
+  else {
+    init_errno = errno; got = 0;
+    if (pvm(0, (uintptr_t)&probe, &got, 4) == 4 && got == 0x5afe) via_pvm = 1;
+    else { init_errno = errno; return -2; }                  // neither route can read our own memory
+  }
+  inited = 1; return 0;
+}
+int ms_init_errno(void) { return init_errno; }
+int ms_init_step(void) { return init_step; }
+void ms_force_pvm(int on) { via_pvm = on; }
 
 // ---------- value helpers ----------
 static V load(int t, const uint8_t *p) {
@@ -263,7 +294,7 @@ long ms_rows(long from, long cnt, char *out, size_t outsz) {
 int ms_write(uint64_t a, int t, const char *text) {
   V v; if (!parse(t, text, &v, 0)) return -4;
   uint8_t b[8] = {0}; store(t, v, b);
-  return pwrite64(memfd, b, SZ[t], (off64_t)a) == SZ[t] ? 0 : -1;
+  return wr(a, b, SZ[t]) == SZ[t] ? 0 : -1;
 }
 
 // ---------- freeze ----------
@@ -273,7 +304,7 @@ static void *fz_loop(void *a) {
   (void)a;
   for (;;) {
     pthread_mutex_lock(&fz_mu);
-    for (int i = 0; i < 256; i++) if (fz[i].on) pwrite64(memfd, fz[i].raw, SZ[fz[i].type], (off64_t)fz[i].addr);
+    for (int i = 0; i < 256; i++) if (fz[i].on) (void)wr(fz[i].addr, fz[i].raw, SZ[fz[i].type]);
     pthread_mutex_unlock(&fz_mu); usleep(25000);
   }
   return 0;
@@ -298,6 +329,7 @@ int ms_freeze(uint64_t a, int t, const char *text, int on) {
 static const char *S(JNIEnv *e, jstring s) { return s ? (*e)->GetStringUTFChars(e, s, 0) : 0; }
 static void R(JNIEnv *e, jstring s, const char *c) { if (s && c) (*e)->ReleaseStringUTFChars(e, s, c); }
 jint J(memInit)(JNIEnv *e, jclass c, jstring d) { const char *s = S(e, d); int r = ms_init(s); R(e, d, s); return r; }
+jstring J(memError)(JNIEnv *e, jclass c) { char o[64]; snprintf(o, sizeof o, "step %d, errno %d", ms_init_step(), ms_init_errno()); return (*e)->NewStringUTF(e, o); }
 jint J(scanFirst)(JNIEnv *e, jclass c, jint t, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_first(t, k, x, y); R(e, a, x); R(e, b, y); return r; }
 jint J(scanNext)(JNIEnv *e, jclass c, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_next(k, x, y); R(e, a, x); R(e, b, y); return r; }
 void J(scanCancel)(JNIEnv *e, jclass c) { ms_cancel(); }

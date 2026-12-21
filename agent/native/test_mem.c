@@ -11,8 +11,9 @@ int ms_init(const char*); int ms_first(int,int,const char*,const char*); int ms_
 long ms_count(void); long ms_rows(long,long,char*,size_t); int ms_write(uint64_t,int,const char*); int ms_freeze(uint64_t,int,const char*,int);
 int ms_undo(void); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
 static int has(uint64_t a){ static char o[1<<16]; long n=ms_rows(0,ms_count()>5000?5000:ms_count(),o,sizeof o); char k[32]; snprintf(k,sizeof k,"\n%llx\t",(unsigned long long)a); char*h=malloc(strlen(o)+2); h[0]='\n'; strcpy(h+1,o); int r=strstr(h,k)!=0; free(h); (void)n; return r; }
-int main(void){
-  assert(ms_init("/tmp")==0);
+void ms_force_pvm(int);
+int main(int argc,char**argv){
+  assert(ms_init("/tmp")==0); if(argc>1){ ms_force_pvm(1); puts("mode: process_vm_readv"); } else puts("mode: /proc/self/mem");
   int32_t *arr = mmap(0, 1<<20, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
   for (int i=0;i<1000;i++) arr[i]=i*7+3;
   arr[500]=123456789; arr[900]=123456789;

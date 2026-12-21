@@ -7,7 +7,8 @@ public final class Native {
     public static native double fps();           // frames/s seen at eglSwapBuffers, 0 if none
     public static native void setScope(int s);   // 0 = game libs, 1 = + ART/libutils (Java time)
     // ---- memory scanner / editor (all calls except the two scan* ones are cheap; run those off the UI thread) ----
-    public static native int memInit(String cacheDir);
+    public static native int memInit(String cacheDir);   // 0 ok; safe to call again
+    public static native String memError();             // why memInit failed
     public static native int scanFirst(int type, int cond, String a, String b);   // >=0 hits, 0 for snapshot; <0 error
     public static native int scanNext(int cond, String a, String b);
     public static native void scanCancel();

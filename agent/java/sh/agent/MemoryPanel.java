@@ -148,6 +148,7 @@ final class MemoryPanel {
         }
         card.addView(body, bp);
 
+        if (Native.memInit(act.getCacheDir().getAbsolutePath()) != 0) toast("Memory access unavailable: " + Native.memError());
         syncState();
         root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View v) { UI.post(tick); }
@@ -244,6 +245,7 @@ final class MemoryPanel {
                 if (r == -2) toast("Too much memory for an unknown-value scan. Use an exact value first.");
                 else if (r == -4) toast("Invalid value");
                 else if (r == -5) toast("Cancelled");
+                else if (r == -3) toast(Native.scanBusy() ? "A scan is already running" : "Memory editor not ready: " + Native.memError() + (Native.hasScan() ? "" : ". Try NEW SCAN."));
                 else if (r < 0) toast("Scan failed (" + r + ")");
                 condIdx = 0; syncState();
             });
