@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "1.7",
-  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.7/SpeedPatcher-7.apk",
-  "sha256": "4a7c05307daae431259af2ac7ea6ddbcb43488ce1598685f779020662bc286ff",
-  "notes": "Memory editor: remove result limits (results grow with available RAM; stop only when the device runs low); unknown-value scan limited only by free storage"
+  "versionCode": 8,
+  "versionName": "1.8",
+  "apk": "https://github.com/ClemEsBot1/speed-patcher/releases/download/v1.8/SpeedPatcher-8.apk",
+  "sha256": "91f7e7d27ee04c0e208d71df0a346e87fe5704feb548a168e40ef2123cbe31eb",
+  "notes": "Per-game patches: bundled profiles injected into the game, in-game Money Finder (BigDouble-aware, handles K/M/B/T/aa suffixes and hidden decimals), Idle Miner Tycoon profile"
 }
