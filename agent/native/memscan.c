@@ -38,6 +38,7 @@ typedef struct { int cond, type; V a, b; double eps; } Q;
 
 static int memfd = -1, rtype = T_I32, mode;   // mode: 0 none, 1 result list, 2 snapshot on disk
 static Res *res, *bak; static size_t nres, nbak;
+static int64_t *bexp;                      // BigDouble scans: exponent of each result (parallel to res)
 static uint8_t *buf, *buf2; static size_t cap;      // cap = result slots reserved (virtual); pages are only committed when used
 static uintptr_t own_lo[2], own_hi[2];
 static char snap_path[600];
@@ -76,6 +77,8 @@ int ms_init(const char *dir) {
     cap = got_sz / sizeof(Res);
     res = (Res *)m; bak = res + cap; buf = (uint8_t *)(bak + cap); buf2 = buf + BUFSZ;
     own_lo[0] = (uintptr_t)m; own_hi[0] = own_lo[0] + 2 * got_sz + 2ull * BUFSZ;
+    void *be = mmap(0, cap * 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (be != MAP_FAILED) { bexp = be; own_lo[1] = (uintptr_t)be; own_hi[1] = own_lo[1] + cap * 8; }
   }
   init_step = 2;
   volatile int probe = 0x5afe; int got = 0;
@@ -176,7 +179,7 @@ static size_t list_regions(void) {
   }
   fclose(f); return n;
 }
-static int overlaps_own(uint64_t a, uint64_t n) { return a < own_hi[0] && a + n > own_lo[0]; }
+static int overlaps_own(uint64_t a, uint64_t n) { return (a < own_hi[0] && a + n > own_lo[0]) || (a < own_hi[1] && a + n > own_lo[1]); }
 
 // stop before the OS kills the game for eating all RAM
 static int low_mem(void) {
@@ -328,7 +331,7 @@ static int big_chunk(uint64_t base, const uint8_t *p, size_t len, void *c) {
   for (size_t i = 0; i + 16 <= len; i += 8) {
     if (!big_match(q, p + i)) continue;
     if (nres >= cap || ((nres & 0x3FFFFF) == 0x3FFFFF && low_mem())) { atomic_store(&truncated_f, 1); return 1; }
-    res[nres].addr = PACK(base + i, T_F64); memcpy(&res[nres].val, p + i, 8); nres++;
+    res[nres].addr = PACK(base + i, T_F64); memcpy(&res[nres].val, p + i, 8); if (bexp) { int64_t e64; memcpy(&e64, p + i + 8, 8); int32_t e32; memcpy(&e32, p + i + 8, 4); bexp[nres] = e64 == (int64_t)e32 ? e64 : e32; } nres++;
   }
   return 0;
 }
@@ -346,16 +349,34 @@ int ms_big_first(double l1, double h1, long long e1, double l2, double h2, long 
   int r = atomic_load(&cancel_f) ? -5 : (nres > 2147483647u ? 2147483647 : (int)nres);
   atomic_store(&busy, 0); return r;
 }
-int ms_big_next(double l1, double h1, long long e1, double l2, double h2, long long e2, int two) {
-  if (!inited || mode != 1 || atomic_exchange(&busy, 1)) return -3;
+// how = 0: shown amount range (BQ); 1 increased, 2 decreased, 3 unchanged, 4 changed since the last scan
+int ms_big_next(int how, double l1, double h1, long long e1, double l2, double h2, long long e2, int two) {
+  if (!inited || mode != 1 || !bexp || atomic_exchange(&busy, 1)) return -3;
   BQ q; mkbq(&q, l1, h1, e1, l2, h2, e2, two); atomic_store(&cancel_f, 0);
-  size_t w = 0; uint8_t b[16];
-  for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
-    uint64_t ad = RA(res[i]);
-    if (rd(ad, b, 16) == 16 && big_match(&q, b)) { res[w].addr = PACK(ad, T_F64); memcpy(&res[w].val, b, 8); w++; }
+  uint8_t b[16]; size_t total = 0;
+  for (int pass = 0; pass < 2; pass++) {                       // pass 0 only counts, so a wrong narrowing never wipes the list
+    size_t w = 0;
+    for (size_t i = 0; i < nres && !atomic_load(&cancel_f); i++) {
+      uint64_t ad = RA(res[i]);
+      if (rd(ad, b, 16) != 16) continue;
+      double m, pm; int64_t e, pe = bexp[i]; int32_t t32; memcpy(&m, b, 8); memcpy(&e, b + 8, 8); memcpy(&t32, b + 8, 4);
+      memcpy(&pm, &res[i].val, 8);
+      if (!(m > 0)) continue;
+      if ((e >> 32) != 0 && (e >> 32) != -1) e = t32;                                 // int exponent followed by padding
+      int keep;
+      if (how == 0) keep = big_match(&q, b);
+      else {
+        int cmp = e != pe ? (e > pe ? 1 : -1) : (m > pm ? 1 : m < pm ? -1 : 0);      // normalised: exponent first, then mantissa
+        keep = how == 1 ? cmp > 0 : how == 2 ? cmp < 0 : how == 3 ? cmp == 0 : cmp != 0;
+      }
+      if (!keep) continue;
+      if (pass == 1) { res[w].addr = PACK(ad, T_F64); memcpy(&res[w].val, &m, 8); bexp[w] = e; }
+      w++;
+    }
+    if (pass == 0) { total = w; if (total == 0 || atomic_load(&cancel_f)) break; } else nres = w;
   }
-  nres = w; nbak = 0;
-  int r = atomic_load(&cancel_f) ? -5 : (int)nres; atomic_store(&busy, 0); return r;
+  nbak = 0;
+  int r = atomic_load(&cancel_f) ? -5 : (int)(total ? nres : 0); atomic_store(&busy, 0); return r;
 }
 int ms_big_write(uint64_t a, double m, long long e) {
   uint8_t b[16]; memcpy(b, &m, 8); memcpy(b + 8, &e, 8);
@@ -435,7 +456,7 @@ static void R(JNIEnv *e, jstring s, const char *c) { if (s && c) (*e)->ReleaseSt
 jint J(memInit)(JNIEnv *e, jclass c, jstring d) { const char *s = S(e, d); int r = ms_init(s); R(e, d, s); return r; }
 jstring J(memError)(JNIEnv *e, jclass c) { char o[64]; snprintf(o, sizeof o, "step %d, errno %d", ms_init_step(), ms_init_errno()); return (*e)->NewStringUTF(e, o); }
 jint J(scanBig)(JNIEnv *e, jclass c, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_first(l1, h1, e1, l2, h2, e2, two); }
-jint J(nextBig)(JNIEnv *e, jclass c, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_next(l1, h1, e1, l2, h2, e2, two); }
+jint J(nextBig)(JNIEnv *e, jclass c, jint how, jdouble l1, jdouble h1, jlong e1, jdouble l2, jdouble h2, jlong e2, jboolean two) { return ms_big_next(how, l1, h1, e1, l2, h2, e2, two); }
 jint J(writeBig)(JNIEnv *e, jclass c, jlong a, jdouble m, jlong ex) { return ms_big_write((uint64_t)a, m, ex); }
 jstring J(readBig)(JNIEnv *e, jclass c, jlong a) { char o[96]; ms_big_read((uint64_t)a, o, sizeof o); return (*e)->NewStringUTF(e, o); }
 jint J(scanFirst)(JNIEnv *e, jclass c, jint t, jint k, jstring a, jstring b) { const char *x = S(e, a), *y = S(e, b); int r = ms_first(t, k, x, y); R(e, a, x); R(e, b, y); return r; }

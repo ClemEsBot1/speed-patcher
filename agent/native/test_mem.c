@@ -9,7 +9,7 @@
 #include <unistd.h>
 int ms_init(const char*); int ms_first(int,int,const char*,const char*); int ms_next(int,const char*,const char*);
 long ms_count(void); long ms_rows(long,long,char*,size_t); int ms_write(uint64_t,int,const char*); int ms_freeze(uint64_t,int,const char*,int);
-int ms_undo(void); int ms_big_first(double,double,long long,double,double,long long,int); int ms_big_next(double,double,long long,double,double,long long,int); int ms_big_write(uint64_t,double,long long); int ms_big_read(uint64_t,char*,size_t); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
+int ms_undo(void); int ms_big_first(double,double,long long,double,double,long long,int); int ms_big_next(int,double,double,long long,double,double,long long,int); int ms_big_write(uint64_t,double,long long); int ms_big_read(uint64_t,char*,size_t); int ms_read(uint64_t,int,char*,size_t); void ms_reset(void);
 static int has(uint64_t a){ static char o[1<<16]; long n=ms_rows(0,ms_count()>5000?5000:ms_count(),o,sizeof o); char k[32]; snprintf(k,sizeof k,"\n%llx\t",(unsigned long long)a); char*h=malloc(strlen(o)+2); h[0]='\n'; strcpy(h+1,o); int r=strstr(h,k)!=0; free(h); (void)n; return r; }
 void ms_force_pvm(int);
 int main(int argc,char**argv){
@@ -46,7 +46,13 @@ int main(int argc,char**argv){
   { struct { double m; long long e; } *bd=(void*)(arr+6000); bd->m=1.2452; bd->e=4; ms_reset();
     r=ms_first(5,3,"0",0); (void)r; ms_reset();
     r=ms_big_first(1.2445,1.2460,4,0,0,0,0); printf("bigdouble first: %d\n", r); assert(r>=1 && has((uint64_t)bd));
-    bd->m=1.3011; r=ms_big_next(1.3005,1.3015,4,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    bd->m=1.3011; r=ms_big_next(0,1.3005,1.3015,4,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    // quick narrowing without typing amounts: increased / unchanged / decreased (exponent rollover counts as increase)
+    r=ms_big_next(1,0,0,0,0,0,0,0); assert(r==0 && ms_count()>=1);   /* nothing went up: list must survive */
+    bd->m=1.4; r=ms_big_next(1,0,0,0,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    r=ms_big_next(3,0,0,0,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    bd->m=1.1; r=ms_big_next(2,0,0,0,0,0,0,0); assert(r>=1 && has((uint64_t)bd));
+    bd->m=1.0; bd->e=5; r=ms_big_next(1,0,0,0,0,0,0,0); assert(r>=1 && has((uint64_t)bd)); bd->m=1.3011; bd->e=4;
     bd->m=1.3011; bd->e=4; assert(ms_big_write((uint64_t)bd, 9.99, 30)==0 && bd->m==9.99 && bd->e==30);
     char o2[96]; ms_big_read((uint64_t)bd,o2,sizeof o2); printf("read back: %s\n", o2);
     struct { double m; int e; int pad; } *b32=(void*)(arr+6100); b32->m=5.5; b32->e=7; b32->pad=0; ms_reset();

@@ -123,7 +123,9 @@ final class MoneyWizard {
     // ---- UI helpers ----
     private final Activity act; private final float density; private final Profile profile; private int fmt;
 
-    MoneyWizard(Activity a) { act = a; density = a.getResources().getDisplayMetrics().density; profile = loadProfile(a); fmt = profile.format; }
+    private final android.content.SharedPreferences prefs;
+
+    MoneyWizard(Activity a) { act = a; prefs = a.getSharedPreferences("sh_money", 0); density = a.getResources().getDisplayMetrics().density; profile = loadProfile(a); fmt = prefs.getInt("fmt", profile.format); }
     private int dp(float v) { return Math.round(v * density); }
     private GradientDrawable shape(int fill, float r, int stroke) { GradientDrawable d = new GradientDrawable(); d.setColor(fill); d.setCornerRadius(dp(r)); if (stroke != 0) d.setStroke(dp(1), stroke); return d; }
     private TextView tv(String s, float sp, int c, boolean bold) { TextView t = new TextView(act); t.setText(s); t.setTextSize(sp); t.setTextColor(c); t.setTypeface(Typeface.DEFAULT, bold ? Typeface.BOLD : Typeface.NORMAL); return t; }
@@ -143,7 +145,7 @@ final class MoneyWizard {
         Dialog d = new Dialog(act); d.requestWindowFeature(Window.FEATURE_NO_TITLE); d.setContentView(body);
         d.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         d.getWindow().setLayout(Math.min(dp(380), (int) (act.getResources().getDisplayMetrics().widthPixels * 0.92f)), -2);
-        d.show(); return d;
+        d.setCanceledOnTouchOutside(true); d.show(); return d;
     }
     private LinearLayout row(View... v) {
         LinearLayout r = new LinearLayout(act); r.setPadding(0, dp(16), 0, 0);
@@ -154,6 +156,9 @@ final class MoneyWizard {
     // ---- flow ----
     void start() {
         Native.memInit(act.getCacheDir().getAbsolutePath());
+        long left = Native.resultCount();
+        if (prefs.getBoolean("active", false) && Native.hasScan() && left > 0 && left < 2147483647L) { resume((int) left); return; }
+        prefs.edit().putBoolean("active", false).apply();
         final LinearLayout c = col();
         c.addView(tv("MONEY FINDER", 11, DIM, true));
         TextView title = tv(profile.name, 20, TXT, true); title.setPadding(0, dp(4), 0, dp(4)); c.addView(title);
@@ -178,12 +183,36 @@ final class MoneyWizard {
         });
     }
 
+    /** Closing the window must not lose the search: the candidates live in the game's memory, this just remembers where we were. */
+    private void resume(final int count) {
+        LinearLayout c = col(); c.addView(tv("SEARCH IN PROGRESS", 11, ACCENT, true));
+        TextView t = tv(String.format("%,d candidates saved (%s). Carry on where you left off.", count, FORMATS[fmt]), 14, TXT, false);
+        t.setPadding(0, dp(6), 0, 0); c.addView(t);
+        TextView resume = btn("RESUME", true), fresh = btn("Start over", false); c.addView(row(fresh, resume));
+        final Dialog d = show(c);
+        resume.setOnClickListener(v -> { d.dismiss(); after(count); });
+        fresh.setOnClickListener(v -> { d.dismiss(); Native.scanReset(); prefs.edit().putBoolean("active", false).apply(); start(); });
+    }
+
+    private void quick(final int how, final int count) {       // how: 1 went up, 2 went down, 3 same, 4 changed
+        narrowing = true;
+        final Dialog wait = busy("Narrowing…");
+        new Thread(() -> {
+            int r = fmt == 0 ? Native.nextBig(how, 0, 0, 0, 0, 0, 0, false) : Native.scanNext(how == 1 ? 7 : how == 2 ? 8 : how == 3 ? 6 : 5, null, null);
+            final int res = r; UI_post(() -> { wait.dismiss(); after(res); });
+        }, "sh-money").start();
+    }
+    private static void UI_post(Runnable r) { ui().post(r); }
+
+    private boolean narrowing;      // true while the last action was a narrowing step (not the first scan)
+
     private void scan(final Amount a, final boolean first) {
+        narrowing = !first;
         final Dialog wait = busy(first ? "Scanning memory…" : "Narrowing…");
         new Thread(() -> {
             int r;
             if (fmt == 0) { double[] g = bigRanges(a); r = first ? Native.scanBig(g[0], g[1], (long) g[2], g[3], g[4], (long) g[5], g[6] > 0)
-                                                               : Native.nextBig(g[0], g[1], (long) g[2], g[3], g[4], (long) g[5], g[6] > 0); }
+                                                               : Native.nextBig(0, g[0], g[1], (long) g[2], g[3], g[4], (long) g[5], g[6] > 0); }
             else {
                 BigDecimal[] b = bounds(a); BigDecimal lo = b[0].scaleByPowerOfTen(a.suffixExp), hi = b[1].scaleByPowerOfTen(a.suffixExp);
                 if (fmt >= 3) { lo = lo.setScale(0, RoundingMode.CEILING); hi = hi.setScale(0, RoundingMode.FLOOR); }
@@ -207,6 +236,13 @@ final class MoneyWizard {
     private void after(int r) {
         if (r == -5) return;
         if (r < 0) { toast("Scan failed (" + r + "): " + Native.memError()); return; }
+        prefs.edit().putBoolean("active", r > 0).putInt("fmt", fmt).apply();
+        if (r == 0 && narrowing) {                                    // never lose the list because of one wrong answer
+            if (fmt != 0) Native.scanUndo();
+            long left = Native.resultCount(); prefs.edit().putBoolean("active", left > 0).apply();
+            message("No match", "Nothing matched that, so your candidate list was kept. Make sure your money really changed, or try another choice.", false);
+            return;
+        }
         if (r == 0) { message("Nothing found", "No value matched. Check the amount is exactly what the game shows, wait until it stops changing while you type it, or try another format (Double, Float, Int, Long).", true); return; }
         if (r <= 8) { choose(r); return; }
         narrow(r);
@@ -219,14 +255,21 @@ final class MoneyWizard {
         final Dialog d = show(c); ok.setOnClickListener(v -> { d.dismiss(); if (retry) { Native.scanReset(); start(); } });
     }
 
-    private void narrow(int count) {
+    private void narrow(final int count) {
         LinearLayout c = col(); c.addView(tv(String.format("%,d candidates", count), 18, TXT, true));
-        TextView t = tv("Now make your money change (collect, spend, or just wait if it ticks up), then type the new amount shown.", 13, DIM, false);
+        TextView t = tv("Your search is saved. You can close this window, play until your money changes, then open MONEY FINDER again. Tap what happened, or type the new amount.", 13, DIM, false);
         t.setPadding(0, dp(8), 0, dp(10)); c.addView(t);
+        TextView up = btn("▲ Went up", false), down = btn("▼ Went down", false), same = btn("＝ Same", false), chg = btn("≠ Changed", false);
+        c.addView(row(up, down)); c.addView(row(same, chg));
+        TextView or = tv("or type the new amount", 11, DIM, false); or.setPadding(0, dp(14), 0, dp(6)); c.addView(or);
         final EditText amount = field("new amount"); c.addView(amount);
-        TextView redo = btn("Start over", false), next = btn("NARROW", true); c.addView(row(redo, next));
-        final Dialog d = show(c);
-        redo.setOnClickListener(v -> { d.dismiss(); Native.scanReset(); start(); });
+        TextView close = btn("Close", false), next = btn("NARROW", true); c.addView(row(close, next));
+        final Dialog d = show(c); d.setCanceledOnTouchOutside(true);
+        up.setOnClickListener(v -> { d.dismiss(); quick(1, count); });
+        down.setOnClickListener(v -> { d.dismiss(); quick(2, count); });
+        same.setOnClickListener(v -> { d.dismiss(); quick(3, count); });
+        chg.setOnClickListener(v -> { d.dismiss(); quick(4, count); });
+        close.setOnClickListener(v -> d.dismiss());
         next.setOnClickListener(v -> { try { Amount a = parse(amount.getText().toString(), profile.alpha); d.dismiss(); scan(a, false); } catch (Exception e) { toast(e.getMessage()); } });
     }
 
@@ -244,8 +287,10 @@ final class MoneyWizard {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(6); c.addView(it, lp);
             it.setOnClickListener(v -> { dd[0].dismiss(); edit(f); });
         }
-        TextView more = btn("NARROW AGAIN", false); c.addView(row(more));
-        dd[0] = show(c); more.setOnClickListener(v -> { dd[0].dismiss(); narrow(count); });
+        TextView close = btn("Close", false), more = btn("NARROW AGAIN", true); c.addView(row(close, more));
+        dd[0] = show(c); dd[0].setCanceledOnTouchOutside(true);
+        close.setOnClickListener(v -> dd[0].dismiss());
+        more.setOnClickListener(v -> { dd[0].dismiss(); narrow(count); });
     }
 
     private String show(long addr, String cur) {
